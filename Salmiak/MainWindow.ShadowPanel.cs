@@ -16,7 +16,7 @@ public partial class MainWindow
     //asset drawer does for Doodads / WMOs / Textures. The mode radio (brush vs raycast bake)
     //sits on top, then the bake options, then the Bake button with its progress bar below it.
     private System.Windows.Controls.CheckBox? _shadowBrushRow, _shadowRayRow;
-    private System.Windows.Controls.Button? _shadowBakeButton;
+    private System.Windows.Controls.Button? _shadowBakeButton, _shadowBakeAllButton, _shadowCancelButton;
     private System.Windows.Controls.TextBlock? _shadowProgressText, _shadowHint;
     private System.Windows.Controls.Border? _shadowFill;
     private const double ShadowBarWidth = 168;
@@ -36,6 +36,15 @@ public partial class MainWindow
     //state, and it fights the blue of every other control on this sidebar.
     private static readonly System.Windows.Media.Brush ShadowDone =
         new System.Windows.Media.SolidColorBrush(System.Windows.Media.Color.FromRgb(0x4e, 0x8b, 0x57));
+    //The dim colour a control takes while the soft pass is not reading it. The framework has no
+    //disabled control state to ask for, so dim paint is what says "this knob does nothing now".
+    private static readonly System.Windows.Media.Brush ShadowMuted =
+        new System.Windows.Media.SolidColorBrush(System.Windows.Media.Color.FromRgb(0x59, 0x59, 0x60));
+
+    //The options only the soft pass reads: softness, the hit limit, which layers are softened and
+    //the size floor that sends a whole small model to the solid pass.
+    private static bool ShSoftOnly(int k) => k == 4 || k == 5 || k == 7 || k == 8;
+    private static bool ShSoftOnlyCheck(int k) => k == 8;
 
     private void BuildShadowPanel()
     {
@@ -57,22 +66,34 @@ public partial class MainWindow
         System.Windows.Controls.Slider Make(string label, int k, double min, double max)
         {
             double v = ShGet(k);
+            //Painted dim straight away when the soft pass is off, so the sidebar reads the same way
+            //RefreshShadowOptions paints it later.
+            bool muted = ShSoftOnly(k) && _viewport != null && !_viewport.ShadowHighRes;
             var head = new System.Windows.Controls.TextBlock
             {
-                Text = $"{label}: {ShText(k)}", Foreground = System.Windows.Media.Brushes.LightGray,
+                Text = $"{label}: {ShText(k)}", Foreground = muted ? ShadowMuted : System.Windows.Media.Brushes.LightGray,
                 FontSize = 11, Margin = new Thickness(0, 6, 0, 2),
             };
             var sl = new System.Windows.Controls.Slider
             {
                 Minimum = min, Maximum = max, Value = v,
-                Foreground = ShadowAccent, Margin = new Thickness(0, 0, 0, 2),
+                Foreground = muted ? ShadowMuted : ShadowAccent, Margin = new Thickness(0, 0, 0, 2),
             };
+            //A slider the soft pass is not reading stays put: the thumb is pushed back and only the
+            //line above it prints the value a later soft bake would use, so a greyed control cannot
+            //be changed behind the user's back.
+            var inert = false;
             sl.ValueChanged += (_, ev) =>
             {
-                //Write first and print what the viewport settled on, so a control never shows a
-                //number the bake cannot reach: the hit limit in particular is capped at the ray
-                //count the softness gives.
-                ShSet(k, ev.NewValue);
+                if (inert) return;
+                if (ShSoftOnly(k) && _viewport != null && !_viewport.ShadowHighRes)
+                {
+                    inert = true;
+                    sl.Value = ShGet(k);
+                    inert = false;
+                }
+                else
+                    ShSet(k, ev.NewValue);
                 head.Text = $"{label}: {ShText(k)}";
             };
             col.Children.Add(head);
@@ -83,13 +104,17 @@ public partial class MainWindow
 
         System.Windows.Controls.CheckBox MakeCheck(string label, int k)
         {
+            bool muted = ShSoftOnlyCheck(k) && _viewport != null && !_viewport.ShadowHighRes;
             var cb = new System.Windows.Controls.CheckBox
             {
-                Content = label, Foreground = System.Windows.Media.Brushes.White,
+                Content = label, Foreground = muted ? ShadowMuted : System.Windows.Media.Brushes.White,
                 IsChecked = ShcGet(k), Margin = new Thickness(0, 4, 0, 1),
             };
             cb.Click += (_, _) =>
             {
+                //A dim box refuses the toggle rather than flipping and being repainted: its state is
+                //only read by the soft pass, so clicking it while that pass is off must do nothing.
+                if (ShSoftOnlyCheck(k) && _viewport != null && !_viewport.ShadowHighRes) { RefreshShadowOptions(); return; }
                 ShcSet(k, !ShcGet(k));
                 RefreshShadowOptions();
             };
@@ -129,16 +154,8 @@ public partial class MainWindow
         Section("Bake options");
         MakeCheck("Doodad shadows (M2)", 0);
         MakeCheck("Alpha-test foliage", 1);
-        //Says which layers the ray count on the sliders below is asked of: on means only the layers
-        //whose picture really has holes in it, so a trunk, a crate or an alpha-flagged layer drawn
-        //from a solid picture keeps the one-ray shadow that makes its blob dense. Off puts every
-        //alpha-flagged layer through the count, which is how the bake behaved before.
-        var cbSeeThrough = MakeCheck("Soften see-through layers only", 8);
-        cbSeeThrough.ToolTip = "On: the softness and hit limit below are asked only of the layers whose texture really has holes - leaves, a lattice, a torn banner. Bark, a slatted fence, a picture with no transparent pixel in it blocks light from a single ray the way a wall does, so a small prop keeps a dense shadow while a tree crown stays thin. Off: every alpha-flagged layer goes through the ray count, which thins the shadow of every doodad with leaves on it.";
         MakeCheck("Skip transparent", 5);
         MakeCheck("Slopes block sun", 6);
-        MakeCheck("Soft shadows (slow)", 2);
-        MakeCheck("Jitter rays", 3);
         MakeCheck("Keep existing shadows", 4);
 
         Section("Sun & rays");
@@ -146,14 +163,18 @@ public partial class MainWindow
         Make("Sun rotation", 1, 0, 360);
         Make("Max length", 2, 20, 600);
         Make("Alpha cutoff", 3, 0, 255);
+
+        //Everything under this heading is read only by the soft pass, so it goes grey while Soft
+        //shadows is off: the framework has no disabled control, and a dim brush plus a click that
+        //refuses to write is what makes a control read as unused rather than as another knob.
+        Section("Soft shadows");
+        var cbSoft = MakeCheck("Soft shadows (slow)", 2);
+        cbSoft.ToolTip = "Cast a small grid of rays across every texel instead of one ray at its middle, and shadow the texel only when enough of that grid hits something. This is what thins a tree crown to something near the shadow the client baked, at the cost of tracing samples x samples rays per texel.";
         Make("Softness", 4, 1, 8);
         var slLimit = Make("Hit limit", 5, 1, 64);
-        //The readout next to it is capped at the ray count the Softness slider gives, so the tooltip
-        //has to say what the two together ask for.
-        slLimit.ToolTip = "How many of the Softness rays have to hit a see-through layer before the texel is shadowed. 3x means 3x3 = 9 rays, so 8 of 9 lets a single leaf hole through and matches the shadow the client has under a tree. Only the see-through layers use this count: walls, trunks, crates and any layer whose picture has no holes block light from a single ray. The readout shows the limit the bake can reach, so a number past the ray count reads as the ray count.";
-        Make("Jitter", 6, 0, 40);
-        //Size is the blunt version of the same idea the texture coverage gives: a model whose whole
-        //box is a few texels wide has a shadow too small for a ray count to mean anything in.
+        slLimit.ToolTip = "How many of the Softness rays have to hit a see-through layer before the texel is shadowed. 3x means 3x3 = 9 rays, so 8 of 9 lets a single leaf hole through and matches the shadow the client has under a tree. The readout shows the limit the bake can reach, so a number past the ray count reads as the ray count.";
+        var cbSeeThrough = MakeCheck("Soften see-through layers only", 8);
+        cbSeeThrough.ToolTip = "On: the ray count above is asked only of the layers whose picture really has holes - leaves, a lattice, a torn banner. Bark, a slatted fence, a trunk or a crate is drawn from a picture with no holes in it, so it blocks light from a single ray the way a wall does and keeps a dense shadow. Off: every alpha-flagged layer goes through the ray count, which thins the shadow of every doodad that has leaves on it.";
         var slSolid = Make("Solid under", 7, 0, 12);
         slSolid.ToolTip = "A model or WMO group this small blocks light from a single ray whatever its textures are, because its shadow is only a couple of texels wide and a ray count there would only make it thinner. 0 leaves every model to the pass its textures ask for, which is what the see-through-only checkbox already decides by picture rather than by size. 2 yd is enough to give a small prop a solid shadow.";
 
@@ -166,6 +187,31 @@ public partial class MainWindow
         };
         _shadowBakeButton.Click += (_, _) => BakeShadowNow();
         col.Children.Add(_shadowBakeButton);
+
+        //The whole map next to the chunks: same settings, every tile the map's WDT promises rather
+        //than the ones the view happens to hold. The walk costs one tile at a time, so it does not
+        //have to hold a continent - and it is long enough that the bar under it has to be watched.
+        _shadowBakeAllButton = new System.Windows.Controls.Button
+        {
+            Content = "Bake Whole Map", Foreground = System.Windows.Media.Brushes.White,
+            Background = ShadowAccent, BorderThickness = new Thickness(0),
+            Padding = new Thickness(6, 3, 6, 4), Margin = new Thickness(0, 4, 0, 2),
+            ToolTip = "Ray-bake every tile this map's WDT says exists, at the settings on this sidebar. Tiles are walked one at a time starting nearest the camera, so the bar counts chunks across the whole map. Long: a continent is thousands of chunks. Ctrl+Z does not undo a whole map - the export writes the tiles it landed.",
+        };
+        _shadowBakeAllButton.Click += (_, _) => BakeWholeMapNow();
+        col.Children.Add(_shadowBakeAllButton);
+
+        //The stop valve for a walk that is taking too long or has clearly stalled: the tiles that
+        //already finished keep their shadows, only the tiles past there are left alone.
+        _shadowCancelButton = new System.Windows.Controls.Button
+        {
+            Content = "Cancel Bake", Foreground = System.Windows.Media.Brushes.White,
+            Background = ShadowTrack, BorderThickness = new Thickness(0),
+            Padding = new Thickness(6, 3, 6, 4), Margin = new Thickness(0, 4, 0, 2),
+            ToolTip = "Stop the bake that is running or queued. The chunks the rays already settled are kept and exported; the rest of the map is left as it was. Press again while it is still winding down and it stops sooner.",
+        };
+        _shadowCancelButton.Click += (_, _) => CancelShadowNow();
+        col.Children.Add(_shadowCancelButton);
 
         //Progress goes directly under the Bake button, so the thing that fills up sits at the place
         //that started it. The counter line is the one that stays readable while the bake walks the
@@ -188,7 +234,7 @@ public partial class MainWindow
 
         _shadowHint = new System.Windows.Controls.TextBlock
         {
-            Text = "Chunks: click / Shift+drag, C = reset, Shift+C = whole tile. No chunks picked = every edited tile.",
+            Text = "Chunks: click / Shift+drag, C = reset, Shift+C = whole tile. No chunks picked = every edited tile. Dim controls are read only while Soft shadows is on.",
             Foreground = System.Windows.Media.Brushes.Gray, FontSize = 10, TextWrapping = TextWrapping.Wrap,
             Margin = new Thickness(0, 6, 0, 0),
         };
@@ -209,7 +255,6 @@ public partial class MainWindow
             3 => _viewport.ShadowAlphaThreshold,
             4 => _viewport.ShadowHighResSamples,
             5 => _viewport.ShadowHighResThreshold,
-            6 => _viewport.ShadowJitterValue * 100d,
             _ => _viewport.ShadowSolidUnder,
         });
     }
@@ -234,13 +279,12 @@ public partial class MainWindow
             3 => _viewport.ShadowAlphaThreshold,
             4 => _viewport.ShadowHighResSamples,
             5 => _viewport.ShadowHighResThreshold,
-            6 => (int)Math.Round(_viewport.ShadowJitterValue * 100f),
             _ => (int)Math.Round(_viewport.ShadowSolidUnder),
         };
         return k switch
         {
             0 => $"{v}°",  1 => $"{v}°",  2 => $"{v} yd",  3 => $"{v}",
-            4 => $"{v}x",  5 => $"{v}",  6 => $"{v} ‰", _ => $"{v} yd",
+            4 => $"{v}x",  _ => $"{v} yd",
         };
     }
 
@@ -255,7 +299,6 @@ public partial class MainWindow
             case 3: _viewport.ShadowAlphaThreshold = (int)v; break;
             case 4: _viewport.ShadowHighResSamples = (int)v; break;
             case 5: _viewport.ShadowHighResThreshold = (int)v; break;
-            case 6: _viewport.ShadowJitterValue = (float)(v / 100d); break;
             case 7: _viewport.ShadowSolidUnder = (float)v; break;
         }
     }
@@ -268,7 +311,6 @@ public partial class MainWindow
             0 => _viewport.ShadowDoodads,
             1 => _viewport.ShadowAlphaTest,
             2 => _viewport.ShadowHighRes,
-            3 => _viewport.ShadowJitter,
             4 => _viewport.ShadowKeepOld,
             5 => _viewport.ShadowSkipTransparent,
             6 => _viewport.ShadowTerrainBlocks,
@@ -285,7 +327,6 @@ public partial class MainWindow
             case 0: _viewport.ShadowDoodads = v; break;
             case 1: _viewport.ShadowAlphaTest = v; break;
             case 2: _viewport.ShadowHighRes = v; break;
-            case 3: _viewport.ShadowJitter = v; break;
             case 4: _viewport.ShadowKeepOld = v; break;
             case 5: _viewport.ShadowSkipTransparent = v; break;
             case 6: _viewport.ShadowTerrainBlocks = v; break;
@@ -298,17 +339,25 @@ public partial class MainWindow
     private void RefreshShadowOptions()
     {
         if (_viewport == null) return;
+        //The soft-pass-only controls go dim while Soft shadows is off, which is how a control that
+        //does nothing reads here: the framework has no disabled state to ask the control for.
+        bool soft = _viewport.ShadowHighRes;
         for (int i = 0; i < _shSliders.Count; i++)
         {
             var (sl, head, name, k) = _shSliders[i];
             double v = ShGet(k);
             sl.Value = v;
             head.Text = $"{name}: {ShText(k)}";
+            var muted = ShSoftOnly(k) && !soft;
+            head.Foreground = muted ? ShadowMuted : System.Windows.Media.Brushes.LightGray;
+            sl.Foreground = muted ? ShadowMuted : ShadowAccent;
         }
         for (int i = 0; i < _shChecks.Count; i++)
         {
             var (cb, k) = _shChecks[i];
             cb.IsChecked = ShcGet(k);
+            var muted = ShSoftOnlyCheck(k) && !soft;
+            cb.Foreground = muted ? ShadowMuted : System.Windows.Media.Brushes.White;
         }
         if (_shadowBrushRow != null) _shadowBrushRow.IsChecked = _viewport.ShadowMode && !_viewport.BakeChunksMode;
         if (_shadowRayRow != null) _shadowRayRow.IsChecked = _viewport.BakeChunksMode;
@@ -370,5 +419,25 @@ public partial class MainWindow
             : "Ray-baking the edited tiles - watch the bar under the button.");
         if (_shadowHint != null) _shadowHint.Text = "Baking, one chunk per slice - Ctrl+Z undoes when the bar is full.";
         //The chunk list is deliberately kept so the sun can be retuned and the same chunks rebaked.
+    }
+
+    //The whole map at the settings this sidebar holds: the viewport walks every tile the map's WDT
+    //promises, one tile at a time, and the bar under the buttons counts chunks across all of them.
+    private void BakeWholeMapNow()
+    {
+        if (_viewport == null) return;
+        if (_viewport.MapName == null) { Say("Bake shadows: open a terrain map first."); return; }
+        ResetShadowBar();
+        if (!_viewport.StartShadowBake(GlViewport.BakeScope.WholeMap)) return;
+        Say("Whole-map bake started - this is every tile the map promises, so the bar counts chunks across the map. Cancel Bake stops it and keeps what landed.");
+        if (_shadowHint != null) _shadowHint.Text = "Whole map, tile by tile - the Cancel button stops the walk and keeps the tiles that finished.";
+    }
+
+    //Stops whatever bake is running or queued; the work already spent is kept.
+    private void CancelShadowNow()
+    {
+        if (_viewport == null) return;
+        if (!_viewport.CancelShadowBake()) { Say("Cancel bake: nothing is baking right now."); return; }
+        Say("Cancel bake: the chunks already walked are kept, the rest are left alone. The bar stops where the rays did.");
     }
 }

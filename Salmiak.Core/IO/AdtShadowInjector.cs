@@ -273,6 +273,49 @@ public sealed class AdtShadowInjector
         return packed;
     }
 
+    // The inverse of PackShadowBits: a packed MCSH payload back into a chunk's grid, with a lit
+    // texel as 255 the way the parsed one has it.
+    public static byte[] UnpackShadowBits(byte[] packed)
+    {
+        var grid = new byte[4096];
+        if (packed == null || packed.Length < 512) return grid;
+        for (int row = 0; row < 64; row++)
+            for (int col = 0; col < 64; col++)
+            {
+                var b = packed[row * 8 + (col >> 3)];
+                if ((b & (1u << (col & 7))) == 0) continue;
+                grid[row * 64 + col] = (byte)255;
+            }
+        return grid;
+    }
+
+    // Bits a whole-map walk settled for a tile, written onto an ADT that was just read out of the
+    // archives: the walk keeps its results as packed bits rather than as parsed tiles, because a
+    // continent is 741 tiles of those, so a chunk that is streamed later - far from where the
+    // camera stood when the rays ran - would otherwise be handed the file's own bits and draw
+    // none of that work. A chunk the bits say nothing about keeps whatever the file parsed, and
+    // an all-off entry is cleared on purpose rather than left as the file's, because a shadow the
+    // bake removed must be gone when the tile is drawn again. Returns the chunks written.
+    public static int ApplyShadowBits(AdtFile adt, Dictionary<string, byte[]> packedByKey)
+    {
+        if (adt == null || packedByKey == null || packedByKey.Count == 0) return 0;
+        var applied = 0;
+        for (int y = 0; y < AdtFile.ChunksPerSide; y++)
+            for (int x = 0; x < AdtFile.ChunksPerSide; x++)
+            {
+                var ch = adt.Chunks[y, x];
+                if (ch == null) continue;
+                if (!packedByKey.TryGetValue($"{ch.IndexX}_{ch.IndexY}", out var packed)) continue;
+                var grid = UnpackShadowBits(packed);
+                var any = false;
+                foreach (var v in grid)
+                    if (v != 0) { any = true; break; }
+                ch.ShadowMap = any ? grid : null;
+                applied++;
+            }
+        return applied;
+    }
+
     // Shadow-only export path: patch MCSH in the pristine .adt, then prove that the
     // result re-parses to exactly the edited tile (shadow maps aside). Returns null
     // when the proof fails, in which case the caller must use the full writer.

@@ -213,6 +213,9 @@ public sealed partial class GlViewport
         {
             _editedTiles.Clear();
             _addedTiles.Clear();
+            //A whole-map bake's bits belong to the map they were baked over, so opening another
+            //map drops them the same way it drops the edited tiles.
+            _mapShadows.Clear();
             _editedMap = mapName;
         }
         _tileCache = new();
@@ -361,6 +364,17 @@ public sealed partial class GlViewport
                 catch { adt = null; }
 
                 cache[(tx, ty)] = adt;
+                //A whole-map bake keeps its results as packed bits per tile, not as parsed tiles, so
+                //the tile the loader reads far from the camera is the file's own copy otherwise:
+                //flying closer to a stretch that was baked would then draw the archive's shadows and
+                //none of the work the rays did. Writing the bits here onto the freshly parsed tile
+                //is what makes a baked tile look the same wherever the camera went while it baked.
+                if (adt != null && !_mapShadows.IsEmpty && _mapShadows.TryGetValue((tx, ty), out var shadowBits))
+                {
+                    if (AdtShadowInjector.ApplyShadowBits(adt, shadowBits) > 0 &&
+                        Math.Max(Math.Abs(tx - cx), Math.Abs(ty - cy)) <= LoadRadius)
+                        _tilesDirty = true;
+                }
                 if (adt != null && Math.Max(Math.Abs(tx - cx), Math.Abs(ty - cy)) <= LoadRadius)
                     _tilesDirty = true;
 

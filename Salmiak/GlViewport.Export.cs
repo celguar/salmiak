@@ -221,12 +221,45 @@ public sealed partial class GlViewport
                 rebuilt++;
             }
         }
+        //A whole-map bake never lands in the edited set: a continent is hundreds of tiles, and the
+        //walk kept nothing but the packed MCSH bits of the chunks whose shadow actually changed,
+        //keyed "indexX_indexY" the way the injector reads a chunk off the raw .adt. Patching the
+        //archive's own bytes is the whole point: the tiles never have to come back through a
+        //writer, which is what an ADT a whole map of them would otherwise cost is made of.
+        int whole = 0, wholeSkipped = 0;
+        foreach (var kv in _mapShadows)
+        {
+            //A tile the user also edited was already shipped above, and that path carries their
+            //heights, textures and objects as well, so it wins over these bits.
+            if (_editedTiles.ContainsKey(kv.Key)) continue;
+            var (tx, ty) = kv.Key;
+            string adtPath = $@"World\Maps\{_mapName}\{_mapName}_{tx}_{ty}.adt";
+            byte[]? original = null;
+            try
+            {
+                using var s = _mpq.OpenFile(adtPath);
+                using var ms = new System.IO.MemoryStream();
+                s.CopyTo(ms);
+                original = ms.ToArray();
+            }
+            catch { }
+            //No base file: a whole-map bake cannot invent a tile out of shadow bits alone, so the
+            //tile is left out of the patch rather than shipped as a broken one.
+            if (original == null) { wholeSkipped++; continue; }
+            var inj = AdtShadowInjector.Inject(original, kv.Value);
+            if (inj == null) { wholeSkipped++; continue; }
+            files[adtPath] = inj;
+            whole++;
+        }
+        if (whole > 0 && Notify != null)
+            Notify?.Invoke($"{whole} whole-map ADT(s) patched shadows-only" +
+                           (wholeSkipped > 0 ? $" ({wholeSkipped} tile(s) left out: no base .adt to patch or no room for MCSH)" : ""));
         if (injected > 0 && Notify != null)
             Notify?.Invoke($"{injected} ADT(s) patched shadows-only ({rebuilt} rebuilt in full)");
         else if (rebuilt > 0 && Notify != null)
             Notify?.Invoke($"{rebuilt} ADT(s) rebuilt in full ({injected} patched shadows-only)");
 
-        if (!_editedTiles.IsEmpty && files.Count == 0)
+        if (!_editedTiles.IsEmpty && _mapShadows.IsEmpty && files.Count == 0)
             throw new InvalidOperationException("Could not read any base ADTs to export.");
 
         if (anyNewTile && _wdt != null)

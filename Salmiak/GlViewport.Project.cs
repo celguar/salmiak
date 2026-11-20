@@ -39,7 +39,8 @@ public sealed partial class GlViewport
 
     public int EditedTileCount => _editedTiles.Count;
 
-    public bool HasExportableEdits => !_editedTiles.IsEmpty || (_mpq?.Overrides.Count ?? 0) > 0;
+    //A whole-map bake keeps its own set of tiles on the side, so it counts as an edit too.
+    public bool HasExportableEdits => !_editedTiles.IsEmpty || !_mapShadows.IsEmpty || (_mpq?.Overrides.Count ?? 0) > 0;
 
     private void MarkEdited(AdtFile adt)
     {

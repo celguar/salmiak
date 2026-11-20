@@ -35,26 +35,44 @@ public partial class MainWindow
             return cb;
         }
 
-        var rot = MakeSlider("Sun rotation", 0, 360, 34, "°");
-        var height = MakeSlider("Sun height", -80, 80, 30, "°");
-        var maxDist = MakeSlider("Max shadow length", 20, 600, 250, " yd");
-        var alphaThresh = MakeSlider("Alpha threshold", 0, 255, 200, "");
-        var samples = MakeSlider("Softness samples", 1, 8, 3, "x");
-        var hitThresh = MakeSlider("Hit limit", 1, 64, 8, "");
-        var jitter = MakeSlider("Ray jitter", 0, 40, 1, " ‰");
-        var solidUnder = MakeSlider("Solid under", 0, 12, 0, " yd");
+        //Same grouping as the shadow sidebar: the plain bake options, then the sun and rays, then
+        //everything only the soft pass reads, under a heading of its own.
+        void Section(string title)
+        {
+            panel.Children.Add(new System.Windows.Controls.TextBlock
+            {
+                Text = title, Foreground = System.Windows.Media.Brushes.LightGray, FontSize = 12, FontWeight = FontWeights.Bold,
+                Margin = new Thickness(0, 10, 0, 4),
+            });
+        }
 
+        Section("Bake options");
         var doodads = MakeCheck("Doodad shadows (M2 triangles)", true);
         var wmos = MakeCheck("WMO shadows (building triangles)", true);
         var alphaTest = MakeCheck("Alpha-test foliage (leaves let light through)", true);
         var skipTransparent = MakeCheck("Skip mostly transparent texture layers", false);
-        var soft = MakeCheck("Soft shadows (sub-texel rays)", false);
-        //Says which layers the ray count is asked of: on sends only the layers whose picture really
-        //has holes through it, so a trunk or a crate keeps a solid one-ray shadow.
-        var seeThroughOnly = MakeCheck("Soften only see-through layers (by texture)", true);
-        var jitterOn = MakeCheck("Jitter rays from the occluder distance", false);
-        var keepOld = MakeCheck("Keep existing shadows (grow the ones already in the ADT)", false);
         var terrainBlocks = MakeCheck("Terrain slopes block the sun", false);
+        var keepOld = MakeCheck("Keep existing shadows (grow the ones already in the ADT)", false);
+
+        Section("Sun & rays");
+        var rot = MakeSlider("Sun rotation", 0, 360, 34, "°");
+        var height = MakeSlider("Sun height", -80, 80, 30, "°");
+        var maxDist = MakeSlider("Max shadow length", 20, 600, 250, " yd");
+        var alphaThresh = MakeSlider("Alpha threshold", 0, 255, 200, "");
+
+        Section("Soft shadows");
+        var soft = MakeCheck("Soft shadows (sub-texel rays)", false);
+        var samples = MakeSlider("Softness samples", 1, 8, 3, "x");
+        var hitThresh = MakeSlider("Hit limit", 1, 64, 8, "");
+        var seeThroughOnly = MakeCheck("Soften only see-through layers (by texture)", true);
+        var solidUnder = MakeSlider("Solid under", 0, 12, 0, " yd");
+        //Dim what only the soft pass reads while that pass is off, the same way the sidebar does:
+        //the dialog has no disabled control to ask for either.
+        if (soft.IsChecked != true)
+        {
+            samples.Foreground = ShadowMuted; hitThresh.Foreground = ShadowMuted; solidUnder.Foreground = ShadowMuted;
+            seeThroughOnly.Foreground = ShadowMuted;
+        }
 
         panel.Children.Add(new System.Windows.Controls.TextBlock { Text = "Scope", Foreground = System.Windows.Media.Brushes.White, Margin = new Thickness(0, 10, 0, 2) });
         var scope = new System.Windows.Controls.ComboBox();
@@ -91,7 +109,6 @@ public partial class MainWindow
         _viewport.ShadowAlphaThreshold = (int)alphaThresh.Value;
         _viewport.ShadowHighResSamples = (int)samples.Value;
         _viewport.ShadowHighResThreshold = (int)hitThresh.Value;
-        _viewport.ShadowJitterValue = (float)jitter.Value / 100f;
         _viewport.ShadowSolidUnder = (float)solidUnder.Value;
         _viewport.ShadowDoodads = doodads.IsChecked == true;
         _viewport.ShadowWmos = wmos.IsChecked == true;
@@ -99,7 +116,6 @@ public partial class MainWindow
         _viewport.ShadowSkipTransparent = skipTransparent.IsChecked == true;
         _viewport.ShadowHighRes = soft.IsChecked == true;
         _viewport.ShadowSoftSeeThroughOnly = seeThroughOnly.IsChecked == true;
-        _viewport.ShadowJitter = jitterOn.IsChecked == true;
         _viewport.ShadowKeepOld = keepOld.IsChecked == true;
         _viewport.ShadowTerrainBlocks = terrainBlocks.IsChecked == true;
 

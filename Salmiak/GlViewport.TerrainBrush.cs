@@ -68,10 +68,10 @@ public sealed partial class GlViewport
     [System.ComponentModel.DesignerSerializationVisibility(System.ComponentModel.DesignerSerializationVisibility.Hidden)]
     //Defaults match WoW Viewer's (30° height, 34° rotation), which is what reproduces Blizzard's
     //own baked shadows; see the sun vector build in BakeShadows for the axis mapping.
-    public float ShadowSunHeight { get; set; } = 30f;
+    public float ShadowSunHeight { get; set; } = 29f;
 
     [System.ComponentModel.DesignerSerializationVisibility(System.ComponentModel.DesignerSerializationVisibility.Hidden)]
-    public float ShadowSunRotation { get; set; } = 34f;
+    public float ShadowSunRotation { get; set; } = 33f;
 
     [System.ComponentModel.DesignerSerializationVisibility(System.ComponentModel.DesignerSerializationVisibility.Hidden)]
     //In ADT units, so 250 is 7.5 chunks of reach. WoW Viewer's own default, 150, only reaches 4.5
@@ -129,18 +129,14 @@ public sealed partial class GlViewport
     public float ShadowSolidUnder { get; set; }
 
     [System.ComponentModel.DesignerSerializationVisibility(System.ComponentModel.DesignerSerializationVisibility.Hidden)]
-    public bool ShadowJitter { get; set; }
-
-    [System.ComponentModel.DesignerSerializationVisibility(System.ComponentModel.DesignerSerializationVisibility.Hidden)]
     //Display only: paints rendered shadows dark violet so a bake's outline is readable at a glance,
     //which the plain Blizzard dimming often is not. Kept out of the bake options because it changes
     //nothing about what gets ray-traced or exported, and the gamelike look stays the default.
     public bool ShadowHighlight { get; set; }
 
-    [System.ComponentModel.DesignerSerializationVisibility(System.ComponentModel.DesignerSerializationVisibility.Hidden)]
-    public float ShadowJitterValue { get; set; } = 0.005f;
-
-    public enum BakeScope { SelectedChunks, EditedTiles, AllTiles }
+    //WholeMap bakes every tile the WDT says exists instead of the ones the view happens to hold,
+    //which is what lets a whole continent be settled in one go - see the tile-at-a-time walk below.
+    public enum BakeScope { SelectedChunks, EditedTiles, AllTiles, WholeMap }
 
     [System.ComponentModel.DesignerSerializationVisibility(System.ComponentModel.DesignerSerializationVisibility.Hidden)]
     public bool DoodadFollow { get; set; }
@@ -335,7 +331,7 @@ public sealed partial class GlViewport
         public Stroke Rec = null!;
         public bool[] Touched = [];
         public Vector3 Sun;
-        public float MaxDist, Cs, TexStep, BaseJitter;
+        public float MaxDist, Cs, TexStep;
         public int SubSamples, SubThreshold;
         public int Index;
         //Current slice size, in chunks; 0 until the first slice has been timed.
@@ -345,6 +341,16 @@ public sealed partial class GlViewport
         //chunk border leans on the next chunk's height vertices, which can be much higher or lower.
         public float[] HyLo = [], HyHi = [];
         public string Map = "";
+        //A whole-map bake walks one tile per turn, so the bar it fills cannot be counted in the
+        //chunks of a single tile: the job is told how many chunks the earlier tiles already
+        //finished and how many the whole map has, and reports those two instead of its own.
+        public bool Whole;
+        public int BaseDone, TotalChunks;
+        //What the rays actually found, counted per chunk so a walk can be read out loud rather than
+        //inferred from how long it took: a bake that found no ground to trace from, or no model in
+        //reach to trace against, finishes just as fast as one that traced, and only the counts tell
+        //those three apart - no ground, no occluders, or rays that agreed with the file's own bits.
+        public int[] TexGround = [], TexNoGround = [], TexShadow = [];
     };
 
     private BakeJob? _job;
@@ -362,7 +368,16 @@ public sealed partial class GlViewport
     {
         if (_job != null) { Notify?.Invoke("Bake shadows: a bake is already running in the viewport, wait for its bar."); return 0; }
         if (_bakeQueued) { Notify?.Invoke("Bake shadows: a bake is queued in the viewport and gathering its models - wait for its bar."); return 0; }
-        if (!PrepareShadowBake(scope)) return 0;
+        //A whole map is never baked in one breath: it is hundreds of tiles, and blocking here would
+        //sit the window in the middle of the frame that asked for it. The sidebar walks it instead.
+        if (scope == BakeScope.WholeMap)
+        {
+            Notify?.Invoke("Bake shadows: use the shadow sidebar's Whole map button for that - the map menu's bake would freeze the window for the whole continent.");
+            return 0;
+        }
+        _cancelAsked = false;
+        _bakeCancelled = false;
+        if (!PrepareScopedShadowBake(scope)) return 0;
         BakeChunks(-1);
         return FinishShadowBake();
     }
@@ -375,21 +390,558 @@ public sealed partial class GlViewport
         if (_bakeQueued) { Notify?.Invoke("Bake shadows: the models of the bake you started are still being gathered - wait for its bar."); return false; }
         //Nothing heavy here on pain of the click never reading: the bar is emptied and labelled, the
         //model gather happens in StepBakeFrame, and it gets its own frame, so the sidebar always
-        //shows an empty blue bar with "Preparing models" before any ray is traced.
+        //shows an empty blue bar with "Preparing models" before any ray is traced. A whole-map bake
+        //only counts the tiles its WDT promises here, which is a 64 by 64 read of one table.
+        _cancelAsked = false;
+        _bakeCancelled = false;
+        _bakeWholeMap = scope == BakeScope.WholeMap;
+        if (_bakeWholeMap && !QueueWholeMap()) { _bakeWholeMap = false; return false; }
         _queuedScope = scope;
         _bakeQueued = true;
         _bakeQueuedIdleDrawn = false;
+        //A whole-map walk owns the tile cache: the prefetch thread would otherwise evict the tiles
+        //it is holding, or stream a whole map's worth of ADTs after it. It is handed back at the
+        //end of the walk.
+        if (scope == BakeScope.WholeMap) StopWorker();
         ShadowBakeProgressReset?.Invoke();
         ShadowBakePreparing?.Invoke();
-        Notify?.Invoke("Ray-baking shadows frame by frame - watch the bar under the Bake button, it turns green when the bake lands; Ctrl+Z undoes it.");
+        Notify?.Invoke(scope == BakeScope.WholeMap
+            ? "Whole-map bake started - every tile this map's WDT promises, one tile at a time. Watch the bar: it counts chunks across the whole map. Its numbers are also written to whole-bake-diag.txt in the Salmiak folder next to settings.json, which is what the walk can be read from exactly. Ctrl+Z does not undo a whole map; the Cancel button stops the walk and keeps the tiles that finished."
+            : "Ray-baking shadows frame by frame - watch the bar under the Bake button, it turns green when the bake lands; Ctrl+Z undoes it.");
         return true;
     }
 
-    //Gathers the chunks to bake and the real triangles that can cast on them, then leaves the work
-    //on _job. Everything expensive but chunk independent happens here so the rays can be sliced.
-    private bool PrepareShadowBake(BakeScope scope)
+    //Stops the bake that is running or queued. The chunks the rays already settled are kept: a
+    //whole-map bake packs a tile's bits the moment that tile is done, and an ordinary one finishes
+    //what it has walked, so a cancel that found the rays stuck costs no work already spent.
+    public bool CancelShadowBake()
     {
-        if (_terrain == null) return false;
+        if (!_bakeQueued && !_bakeWholeMap && _job == null)
+        {
+            Notify?.Invoke("Bake shadows: nothing to cancel.");
+            return false;
+        }
+        if (_cancelAsked)
+        {
+            Notify?.Invoke("Bake shadows: cancel is still being honoured - the bake stops at its next slice.");
+            return true;
+        }
+        _cancelAsked = true;
+        Notify?.Invoke(_bakeWholeMap
+            ? "Bake shadows: cancelling - the tiles that already finished are kept, the rest of the map is left alone."
+            : "Bake shadows: cancelling - the chunks already walked are kept, the rest are left as they were.");
+        return true;
+    }
+
+    //Every tile the WDT says exists, nearest to the camera first: the stretch the user is looking
+    //at settles while they watch, and the rest of the continent follows behind it. One tile at a
+    //time, because a continent is hundreds of tiles and a parsed ADT is megabytes - the walk opens
+    //a tile, ray-bakes its chunks against that tile and its ring, and keeps only the packed MCSH
+    //bits (512 bytes a chunk) that the export patches back into the pristine .adt.
+    private bool _bakeWholeMap;
+    private volatile bool _cancelAsked;
+    private bool _bakeCancelled;
+    private readonly List<(int X, int Y)> _wholeQueue = new();
+    private readonly HashSet<(int X, int Y)> _wholeLoaded = new();
+    private int _wholeTileX = -1, _wholeTileY = -1;
+    //The tile the whole-map walk is baking right now, handed straight to the chunk gather: the walk
+    //owns the tile cache and drops tiles as it goes, so looking this tile up again by key would work
+    //only as long as nothing else evicted it.
+    private AdtFile? _wholeAdt;
+    private int _wholeTileIdx, _wholeDone, _wholeTotal, _wholeBakedChunks, _wholeBakedTiles;
+    //What the rays actually found across the walk, so a whole map that finished in seconds can say
+    //why: no ground means the tiles were never really there to trace from, no occluders means the
+    //gather found nothing to cast, and ground plus occluders with no shadowed texel means the sun
+    //angle or the pass the models were put in is what let the light through.
+    private long _wholeGrounded, _wholeNoGround, _wholeShadowed, _wholeWmoSeen, _wholeM2Seen;
+    //When the walk started, in the same clock the rest of the viewport reads: a continent is 741
+    //tiles and one tile of 256 chunks costs 5-20 s of rays, so the bar alone cannot tell the user
+    //whether the walk is running or idling, and the pace it made so far can.
+    private long _wholeStartMs;
+    //The name of this walk build, printed in its lines: a whole-map walk changes behaviour across
+    //builds, and a session that was left running from an older one shows the older walk, so the
+    //stamp is what tells a stale build from a walk that genuinely found nothing.
+    private const string WalkStamp = "walk v12";
+    //Tiles the walk could not trace at all, split the two ways it happens: the WDT promised a cell
+    //the archives do not hold, versus a tile that was read but gave no chunks to bake. Only the
+    //first explains a walk that finishes in seconds on a real map.
+    private int _wholeTilesMissing, _wholeTilesEmpty;
+    //The two ways a whole-map tile ends with no dark texel, kept apart because they ask for opposite
+    //things: a tile the walk found no models for is open sea or bare grass, and its zero is the
+    //truth; a tile that gathered hundreds of WMOs and thousands of M2s and still settled nothing is
+    //the ray or the box test that hands those models out being wrong. Saying one number for both is
+    //what let a landed walk read as "nothing to cast" when something was in reach and not cast.
+    private int _wholeNoModelsTiles, _wholeQuietTiles;
+    //The second kind, named: the tiles that gathered models yet produced no shadow, with what they
+    //gathered and the ground span their own chunks sit on. A name plus its numbers is what lets the
+    //reach probe be aimed at one of them; a bare count could only be guessed at.
+    private readonly List<string> _wholeQuietList = new();
+    //Why the last tile of a whole-map walk was skipped, so the log can name the guard that refused it
+    //rather than guess: "no terrain renderer to bake into" and "no chunks in scope" look identical to
+    //the user but ask for opposite fixes.
+    private string _wholeLastFail = "";
+
+    //The whole-map walk's numbers are also written to a file next to settings.json: the in-app log is
+    //for the user to read, and a photo of it cannot be trusted for the digits the diagnosis is made
+    //of. The file holds the same lines in a form that can be read exactly, and it is rewritten as
+    //the walk goes, so a walk that is stopped or that dies part way still leaves what it knew.
+    private readonly List<string> _wholeDiag = new();
+    private string _wholeDiagPath = "";
+
+    //A whole-map bake keeps its results as packed MCSH payloads rather than as parsed tiles, so
+    //the export never has to hold a continent in memory: key is the tile, and inside it the
+    //"indexX_indexY" the injector reads off each MCNK header of the raw .adt.
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<(int X, int Y), Dictionary<string, byte[]>> _mapShadows = new();
+
+    //Every tile the WDT says exists, nearest to the camera first: the stretch the user is looking
+    //at settles while they watch, and the rest of the continent follows behind it. The count is
+    //turned into chunk slots straight away, so the bar can be told its total before a tile is
+    //opened - a tile the archives do not hold still owns its full grid of slots, which are counted
+    //as walked.
+    private bool QueueWholeMap()
+    {
+        _wholeQueue.Clear();
+        _wholeLoaded.Clear();
+        _wholeTileX = _wholeTileY = -1;
+        _wholeAdt = null;
+        _wholeTileIdx = _wholeDone = 0;
+        _wholeBakedChunks = _wholeBakedTiles = 0;
+        _wholeGrounded = _wholeNoGround = _wholeShadowed = _wholeWmoSeen = _wholeM2Seen = 0;
+        _wholeTilesMissing = _wholeTilesEmpty = 0;
+        _wholeNoModelsTiles = _wholeQuietTiles = 0;
+        _wholeQuietList.Clear();
+        _wholeLastFail = "";
+        _wholeDiag.Clear();
+        _wholeDiagPath = "";
+        _wholeStartMs = _sw.ElapsedMilliseconds;
+        if (_wdt == null) { Notify?.Invoke("Bake shadows: a whole-map bake needs a streamed map, not one building."); return false; }
+        const int gs = WdtFile.GridSize;
+        var tiles = new List<(int X, int Y)>();
+        for (int ty = 0; ty < gs; ty++)
+            for (int tx = 0; tx < gs; tx++)
+                if (_wdt.TileExists[ty, tx]) tiles.Add((tx, ty));
+        if (tiles.Count == 0) { Notify?.Invoke("Bake shadows: this map's WDT holds no tiles at all."); return false; }
+        //Nearest tile to the camera first, and after that always the closest tile still waiting. A
+        //plain row order would make the walk jump the whole map every other row and re-read a tile
+        //and its ring for every step; hugging the tile just baked keeps the ring the walk already
+        //holds, so a step only opens the strip that moved into reach.
+        var (cx, cy) = CameraTile();
+        var taken = new bool[tiles.Count];
+        int bestX = cx, bestY = cy;
+        for (int n = 0; n < tiles.Count; n++)
+        {
+            int best = -1, bestD = int.MaxValue;
+            for (int i = 0; i < tiles.Count; i++)
+            {
+                if (taken[i]) continue;
+                int dx = tiles[i].X - bestX, dy = tiles[i].Y - bestY;
+                int d = dx * dx + dy * dy;
+                //Ties go to a fixed order, so two bakes of the same map walk it the same way and a
+                //cancel always stops at the same place.
+                if (best < 0 || d < bestD ||
+                    (d == bestD && (tiles[i].Y < tiles[best].Y ||
+                     (tiles[i].Y == tiles[best].Y && tiles[i].X < tiles[best].X))))
+                {
+                    bestD = d;
+                    best = i;
+                }
+            }
+            taken[best] = true;
+            _wholeQueue.Add(tiles[best]);
+            bestX = tiles[best].X;
+            bestY = tiles[best].Y;
+        }
+        _wholeTotal = _wholeQueue.Count * AdtFile.ChunksPerSide * AdtFile.ChunksPerSide;
+        Diag($"start ({WalkStamp}) map {_mapName} tiles {tiles.Count} slots {_wholeTotal} cache {_tileCache.Count} camera {cx}_{cy} maxdist {ShadowMaxDistance}");
+        return true;
+    }
+
+    //Reads one tile of a whole-map bake: the user's own copy when they edited it, the streamed one
+    //when the view already has it, and otherwise straight out of the archives. A tile that is not
+    //in the archives is left in the cache as nothing at all, so the walk never re-opens it.
+    private AdtFile? TileForBake(int tx, int ty)
+    {
+        if (tx < 0 || ty < 0 || tx >= WdtFile.GridSize || ty >= WdtFile.GridSize) return null;
+        var key = (tx, ty);
+        if (_editedTiles.TryGetValue(key, out var edited) && edited != null)
+        {
+            //The user's copy goes into the cache as well, because the gather reads occluders out of
+            //the cache: baking over their objects is what they asked for. Dropping it from the cache
+            //later costs nothing - the edited set still owns it, and the loader hands it back.
+            _tileCache[key] = edited;
+            _wholeLoaded.Add(key);
+            return edited;
+        }
+        if (_tileCache.TryGetValue(key, out var held)) return held;
+        AdtFile? adt = null;
+        var map = _mapName;
+        if (_mpq != null && map != null)
+        {
+            try
+            {
+                var path = $@"World\Maps\{map}\{map}_{tx}_{ty}.adt";
+                if (_mpq.FileExists(path))
+                {
+                    using var s = _mpq.OpenFile(path);
+                    adt = AdtFile.Parse(s);
+                }
+            }
+            catch { adt = null; }
+        }
+        _tileCache[key] = adt;
+        //Bits an earlier pass of this map's whole-map walk settled for this tile go onto the tile as
+        //it is read: the walk keeps results as packed bits, not as parsed tiles, so this is the one
+        //place where a tile that was baked far from the camera gets its work back - both for the
+        //rays, when a later pass overlaps it, and for the view, when the user flies closer.
+        if (adt != null && !_mapShadows.IsEmpty && _mapShadows.TryGetValue(key, out var settledBits))
+            AdtShadowInjector.ApplyShadowBits(adt, settledBits);
+        if (adt != null) _wholeLoaded.Add(key);
+        return adt;
+    }
+
+    //The tiles this walk opened are dropped once they can no longer reach the tile being baked,
+    //which is what keeps the walk at one tile plus its ring. Tiles the view is drawing stay put,
+    //since dropping them would have the streaming loader read them again right away.
+    private void ReleaseWholeTiles(int tx, int ty, int pad)
+    {
+        var (cx, cy) = CameraTile();
+        var keep = new List<(int X, int Y)>();
+        foreach (var k in _wholeLoaded)
+        {
+            if (Math.Max(Math.Abs(k.X - tx), Math.Abs(k.Y - ty)) <= pad) { keep.Add(k); continue; }
+            if (Math.Max(Math.Abs(k.X - cx), Math.Abs(k.Y - cy)) <= LoadRadius) { keep.Add(k); continue; }
+            _tileCache.TryRemove(k, out _);
+        }
+        _wholeLoaded.Clear();
+        foreach (var k in keep) _wholeLoaded.Add(k);
+    }
+
+    //One tile of a whole-map bake: the tile and the ring its rays can reach go into the tile cache
+    //for the ordinary gather to read, and the job it leaves is stamped as a whole-map one so the
+    //bar counts chunks across every tile rather than across this one.
+    private bool PrepareWholeTileBake(int tx, int ty)
+    {
+        _wholeTileX = tx;
+        _wholeTileY = ty;
+        var adt = TileForBake(tx, ty);
+        _wholeAdt = adt;
+        if (adt == null)
+        {
+            //The map's WDT promised a tile the archives do not hold, so there are 64 chunks to
+            //count as walked and nothing to trace. Counting them is what keeps the bar honest.
+            _wholeDone += AdtFile.ChunksPerSide * AdtFile.ChunksPerSide;
+            _wholeTilesMissing++;
+            //Said for every tile the archives do not hold rather than only the first two: these are
+            //rare on a real map, and a walk that quietly skipped a hundred of them would otherwise
+            //read as a walk that was simply quick.
+            var line = $"whole map tile {_wholeTileIdx} at {tx}_{ty} ({WalkStamp}): the archives do not hold it, nothing to trace";
+            Notify?.Invoke(line);
+            if (_wholeTileIdx <= 2) Diag(line);
+            ReleaseWholeTiles(tx, ty, 0);
+            return false;
+        }
+        //What the read gave, for the first tiles only, and every number about it that the gather
+        //line could disagree with: the slot count the ADT's own MCNK headers promised, how many of
+        //them the parser handed over, the dimensions of the array those were read out of, whether
+        //the cache still holds this tile under its key and whether the entry it holds is the very
+        //same object the read returned. Those numbers are what separates a tile that was never
+        //really read from one whose chunks were looked for in the wrong place, and the gather line
+        //below repeats them for the object it was actually given, so the two cannot quietly be
+        //about different tiles.
+        if (_wholeTileIdx <= 2)
+        {
+            int slots = 0, filled = 0;
+            for (int cy = 0; cy < AdtFile.ChunksPerSide; cy++)
+                for (int cx = 0; cx < AdtFile.ChunksPerSide; cx++)
+                {
+                    slots++;
+                    if (adt.Chunks[cy, cx] != null) filled++;
+                }
+            int rows = adt.Chunks.GetLength(0), cols = adt.Chunks.GetLength(1);
+            var key = (tx, ty);
+            var inCache = _tileCache.TryGetValue(key, out var cachedTile) && cachedTile != null;
+            var sameAsCache = inCache && cachedTile == adt;
+            var sameAsField = _wholeAdt == adt;
+            var cacheText = inCache ? "yes" : "no";
+            var cacheSameText = sameAsCache ? "yes" : "no";
+            var fieldSameText = sameAsField ? "yes" : "no";
+            var line = $"read ({WalkStamp}) tile {_wholeTileIdx} at {tx}_{ty}: const {AdtFile.ChunksPerSide} · array {rows}x{cols} flat {adt.Chunks.Length} · slots {slots} · filled {filled} · cache tiles {_tileCache.Count} · key {tx}_{ty} held {cacheText} · same as cache {cacheSameText} · same as field {fieldSameText}";
+            Notify?.Invoke(line);
+            Diag(line);
+        }
+        var pad = (int)Math.Ceiling(Math.Max(10f, ShadowMaxDistance) / AdtFile.TileSize) + 1;
+        for (int dy = -pad; dy <= pad; dy++)
+            for (int dx = -pad; dx <= pad; dx++)
+                if (dx != 0 || dy != 0) TileForBake(tx + dx, ty + dy);
+        //The chunks this step traces, counted here in the open: a step of a walk is about this one
+        //tile, the read above has just shown its array and how many of its slots hold a chunk, and
+        //the list made here is the list the rays get. Looking for the chunks further down, in a call
+        //that reaches this tile only through its parameters, is what let a walk of 489 tiles count
+        //its 125184 slots in twenty seconds while tracing nothing - the gather there printed nothing
+        //at all, and a whole map's chunks were never in the bake even once. Within one tile the
+        //chunks are all different, so nothing has to be recognised as already gathered.
+        var stepTargets = new List<(AdtFile Adt, MapChunk Ch)>();
+        for (int cy = 0; cy < adt.Chunks.GetLength(0); cy++)
+            for (int cx = 0; cx < adt.Chunks.GetLength(1); cx++)
+            {
+                var chStep = adt.Chunks[cy, cx];
+                if (chStep != null) stepTargets.Add((adt, chStep));
+            }
+        if (_wholeTileIdx <= 6)
+            Diag($"gathered ({WalkStamp}) tile {_wholeTileIdx} at {tx}_{ty} · array {adt.Chunks.GetLength(0)}x{adt.Chunks.GetLength(1)} · chunks for this step {stepTargets.Count}");
+        if (!PrepareShadowBake(BakeScope.WholeMap, stepTargets))
+        {
+            _wholeDone += AdtFile.ChunksPerSide * AdtFile.ChunksPerSide;
+            _wholeTilesEmpty++;
+            Diag($"empty ({WalkStamp}) tile {_wholeTileIdx} at {tx}_{ty} · last fail {_wholeLastFail}");
+            //Said for every one of these too: a tile that gave no chunks is the one case where the
+            //bar moves and the rays do not, so it has to be on screen whatever the tile it is.
+            Notify?.Invoke($"whole map tile {_wholeTileIdx} at {tx}_{ty} ({WalkStamp}): was read but gave no chunks to trace ({_wholeLastFail}); its slots are counted as walked");
+            ReleaseWholeTiles(tx, ty, pad);
+            return false;
+        }
+        _job!.BaseDone = _wholeDone;
+        _job!.TotalChunks = _wholeTotal;
+        _job!.Whole = true;
+        return true;
+    }
+
+    //A tile of a whole-map bake is over: its chunks' bits are packed and kept on their own, the
+    //tile itself is let go, and nothing is pushed onto the undo stack - a whole map's worth of
+    //shadow is tens of megabytes of shadow maps, which no one wants to keep twice.
+    private void FinishWholeTile()
+    {
+        if (_job is not { } j) return;
+        var targets = j.Targets;
+        var baked = 0;
+        for (int i = 0; i < targets.Count; i++) if (j.Touched[i]) baked++;
+
+        var tile = targets.Count > 0 ? targets[0].Adt : null;
+        //A tile the user already edited is held whole in the edited set and exports through that
+        //path, which carries their heights, textures and objects as well; only the tiles this walk
+        //read from the archives have to have their bits kept on the side.
+        bool editedAlready = false;
+        if (tile != null)
+            foreach (var kv in _editedTiles)
+                if (kv.Value == tile) { editedAlready = true; break; }
+
+        if (tile != null && !editedAlready)
+        {
+            var packed = new Dictionary<string, byte[]>();
+            foreach (var (adt, ch) in targets)
+            {
+                if (ch == null) continue;
+                var before = AdtShadowInjector.PackShadowBits(j.Rec.Shadows.TryGetValue(ch, out var was) ? was : null);
+                var after = AdtShadowInjector.PackShadowBits(ch.ShadowMap);
+                //A chunk the bake settled exactly as the archive's own file had is left out, so a
+                //tile nothing changed never lands in the patch at all.
+                if (SequenceEqual(before, after)) continue;
+                packed[$"{ch.IndexX}_{ch.IndexY}"] = after;
+            }
+            if (packed.Count > 0 && _wholeTileX >= 0) _mapShadows[(_wholeTileX, _wholeTileY)] = packed;
+        }
+
+        if (baked > 0) { _wholeBakedChunks += baked; _wholeBakedTiles++; }
+        long tg = 0, tn = 0, ts = 0;
+        for (int i = 0; i < targets.Count; i++)
+        {
+            if (j.TexGround != null && i < j.TexGround.Length) tg += j.TexGround[i];
+            if (j.TexNoGround != null && i < j.TexNoGround.Length) tn += j.TexNoGround[i];
+            if (j.TexShadow != null && i < j.TexShadow.Length) ts += j.TexShadow[i];
+        }
+        _wholeGrounded += tg; _wholeNoGround += tn; _wholeShadowed += ts;
+        _wholeWmoSeen += j.Wmos.Count; _wholeM2Seen += j.M2s.Count;
+        //A tile with no dark texel in it is only honest once its two causes are told apart, so the
+        //count of what the gather handed this tile and of the ground its own chunks stand on are
+        //kept here, at the place both are still true of THIS tile rather than of the walk.
+        int models = j.Wmos.Count + j.M2s.Count;
+        var loSpan = j.HyLo != null && j.HyLo.Length > 0 ? j.HyLo[0] : 0f;
+        var hiSpan = j.HyHi != null && j.HyHi.Length > 0 ? j.HyHi[0] : 0f;
+        var spanText = $"ground span {loSpan:F0} .. {hiSpan:F0}";
+        if (models == 0) _wholeNoModelsTiles++;
+        else if (ts == 0)
+        {
+            //Models in reach and not one texel dark: not a tile that can be waved away. It is named
+            //in the file straight away, whatever the gate below decides, because the walk of a map
+            //has only a handful of these and the reach probe is aimed at them.
+            _wholeQuietTiles++;
+            var quietWhere = $"tile {_wholeTileX}_{_wholeTileY}: WMO {j.Wmos.Count} · M2 {j.M2s.Count} · {spanText}";
+            if (_wholeQuietList.Count < 12) _wholeQuietList.Add(quietWhere);
+            Diag($"quiet ({WalkStamp}) tile {_wholeTileIdx} at {_wholeTileX}_{_wholeTileY}: models {models} · dark 0 · chunks changed {baked} · {spanText}");
+        }
+        //Only the tiles the view draws have a mesh to rebuild, which RebuildTile answers for
+        //itself: for everything else this finds nothing and costs nothing.
+        if (tile != null) _terrain?.RebuildTile(tile, _texCache);
+        //Slots counted as walked: a tile that ran out of chunks owns all 64 of them, a tile that
+        //was cut short by a cancel only the chunks its rays actually walked, so the bar of a
+        //cancelled walk stops short of full instead of claiming the tiles past it.
+        _wholeDone += j.Index >= targets.Count ? AdtFile.ChunksPerSide * AdtFile.ChunksPerSide : j.Index;
+        //The on-screen reading of a walked tile is said for EVERY tile it finishes, in a short form:
+        //a tile is under a second of rays at these settings, so the status bar and the log move with
+        //the work. The line used to be sent only for the first tiles and then every thirty-second,
+        //which at that pace put it twenty-odd seconds behind the rays, so a reader who looked up saw
+        //the same reading as the line above it and assumed the walk had told them about an older
+        //tile. It is said after this tile's slots were counted, so the tile that prints owns them,
+        //and its own numbers rather than the walk's, which is what separates "this tile has nothing
+        //to cast" from "this tile had models and cast nothing".
+        var warn = models > 0 && ts == 0 ? " · models in reach, nothing dark" : "";
+        Notify?.Invoke($"whole map tile {_wholeTileIdx}/{_wholeQueue.Count} at {_wholeTileX}_{_wholeTileY}: models WMO {j.Wmos.Count} + M2 {j.M2s.Count} · texels {tg + tn} · dark {ts}{warn} · chunks changed {baked} · walked {_wholeDone}/{_wholeTotal} · {WholePace()}");
+        //The file keeps the long form, and not of every tile: a whole map of long lines is more
+        //than the one who reads it after the fact needs, and the short on-screen line of every tile
+        //already carries the same digits. The tile's ground span is in it because that is the number
+        //the ray corridor and the box test are measured against, and it is what tells a tile of
+        //open sea some five hundred units down from a tile of jungle.
+        if (_wholeTileIdx <= 6 || _wholeTileIdx % 16 == 0)
+            Diag($"done ({WalkStamp}) tile {_wholeTileIdx}/{_wholeQueue.Count} at {_wholeTileX}_{_wholeTileY}: texels {tg + tn} · ground {tg} · none {tn} · dark {ts} · models {models} · WMO {j.Wmos.Count} · M2 {j.M2s.Count} · chunks changed {baked} · {spanText} · done {_wholeDone}/{_wholeTotal} · {WholePace()}");
+        if (_wholeTileX >= 0) ReleaseWholeTiles(_wholeTileX, _wholeTileY, (int)Math.Ceiling(Math.Max(10f, ShadowMaxDistance) / AdtFile.TileSize) + 1);
+        _job = null;
+    }
+
+    private static bool SequenceEqual(byte[] a, byte[] b)
+    {
+        if (a.Length != b.Length) return false;
+        for (int i = 0; i < a.Length; i++)
+            if (a[i] != b[i]) return false;
+        return true;
+    }
+
+    //What pace the walk has made so far, and what that says about the tiles left. The number is
+    //quoted with its unit because a bare "56,5" read as 56 milliseconds and made a walk that traced
+    //nothing look like a walk that was simply quick. The measured pace of a walk over Azeroth's 741
+    //tiles, now that its chunks really reach the rays, is 3-4 s for a tile with buildings and trees
+    //in it and a fraction of a second for a tile of open water or flat grass with no model at all,
+    //so a whole map comes out in tens of minutes rather than hours - the map's own WDT puts
+    //hundreds of cheap tiles in the queue, and only the built-up tiles pay for the rays.
+    private string WholePace()
+    {
+        if (_wholeTileIdx < 1) return "";
+        var spentMs = Math.Max(1L, _sw.ElapsedMilliseconds - _wholeStartMs);
+        var perTileMs = (double)spentMs / _wholeTileIdx;
+        var leftTiles = Math.Max(0, _wholeQueue.Count - _wholeTileIdx);
+        var leftMs = perTileMs * leftTiles;
+        var leftMin = (long)Math.Round(leftMs / 60000d);
+        var perTileText = perTileMs < 1000d ? $"{(long)Math.Round(perTileMs * 10d) / 10d} ms"
+                         : perTileMs < 60000d ? $"{(long)Math.Round(perTileMs / 1000d)} s"
+                         : $"{(long)Math.Round(perTileMs / 60000d)} min";
+        return $"Pace {perTileText} per tile so far, about {(long)Math.Round(leftMin / 60d)} h {(long)Math.Round(leftMin % 60d)} min of tiles left.";
+    }
+
+    //The file next to settings.json where the walk's lines are kept, and one line added to it. Every
+    //line carries the build stamp, which is what separates a walk that ran from this source from one
+    //the user left running from an older build: the log on screen cannot say that of itself, and the
+    //digits of a photo of it cannot be trusted either.
+    private void Diag(string line)
+    {
+        //A continent's walk prints several lines a tile over hundreds of tiles, so the room kept is
+        //for the whole walk rather than for its beginning, and the file is rewritten every so often
+        //rather than per line: the lines that decide the diagnosis are the first tiles' and the ones
+        //said when a walk stops, and those always go through.
+        if (_wholeDiag.Count < 3000) _wholeDiag.Add(line);
+        if (_wholeDiagPath.Length == 0)
+            try
+            {
+                _wholeDiagPath = System.IO.Path.Join(System.Environment.GetFolderPath(System.Environment.SpecialFolder.ApplicationData),
+                                                   "Salmiak", "whole-bake-diag.txt");
+            }
+            catch { _wholeDiagPath = ""; }
+        if (_wholeDiagPath.Length == 0) return;
+        //Rewritten whole in stretches rather than per line, since a continent is hundreds of tiles and
+        //rewriting for every one of them would buy the walk nothing: the lines that matter (the start,
+        //the first tiles, why a walk stopped) always go through.
+        if (_wholeDiag.Count <= 16 || _wholeDiag.Count % 32 == 0 ||
+            line.StartsWith("start") || line.StartsWith("landed") || line.StartsWith("stopped"))
+            try { System.IO.File.WriteAllText(_wholeDiagPath, String.Join("\r\n", _wholeDiag) + "\r\n"); }
+            catch { }
+    }
+
+    //The walk ran out of tiles, or the user stopped it: the bar is only filled when it ran to the
+    //end, since a cancelled one reading green would claim rays that never ran. What the tiles that
+    //did finish settled on stays in _mapShadows either way, which is what a cancel keeps.
+    private void FinishWholeMapBake()
+    {
+        _bakeWholeMap = false;
+        _cancelAsked = false;
+        var tiles = _wholeTileIdx;
+        //Why the tiles that were refused got refused, said once at the end rather than once a tile:
+        //the guard that refused them is what decides which side of the walk has to be fixed.
+        var refusal = "";
+        if (_wholeTilesEmpty > 0)
+            refusal = $"The {_wholeTilesEmpty} tile(s) that gave no chunks were refused by: {_wholeLastFail}";
+        //Why the walk's zeros are what they are, split rather than added: the tiles that had nothing
+        //in reach to cast are open sea and bare grass, and a zero there is the truth rather than a
+        //bug - a ray from a sea floor five hundred units down cannot reach the models of the land
+        //next door. The tiles that DID gather models and still settled not one texel dark are not
+        //explained that way, so they are named with their own numbers and their ground span, which
+        //is what lets the next look be aimed at one tile instead of at the map.
+        var quiet = "";
+        if (_wholeQuietTiles > 0)
+        {
+            quiet = $" Tiles that gathered models and settled no shadow ({_wholeQuietTiles} of {tiles}): {String.Join("  |  ", _wholeQuietList)}";
+            if (_wholeQuietTiles > _wholeQuietList.Count)
+                quiet += $" · only the first {_wholeQuietList.Count} are listed, the rest are in the log file.";
+        }
+        if (!_bakeCancelled && _wholeTotal > 0 && _wholeDone >= _wholeTotal)
+        {
+            ShadowBakeProgress?.Invoke(_wholeTotal, _wholeTotal);
+            Diag($"landed ({WalkStamp}) tiles {tiles} · missing {_wholeTilesMissing} · empty {_wholeTilesEmpty} · no-models tiles {_wholeNoModelsTiles} · quiet tiles {_wholeQuietTiles} · chunks changed {_wholeBakedChunks} · tiles changed {_wholeBakedTiles} · texels {_wholeGrounded + _wholeNoGround} · ground {_wholeGrounded} · none {_wholeNoGround} · dark {_wholeShadowed} · WMO {_wholeWmoSeen} · M2 {_wholeM2Seen} · last fail {_wholeLastFail} · {String.Join(" || ", _wholeQuietList)} · {WholePace()}");
+            Notify?.Invoke($"Whole-map bake landed: {_wholeBakedChunks} chunk(s) changed over {_wholeBakedTiles} of {tiles} tile(s) of {_mapName}. " +
+                           $"{_wholeGrounded + _wholeNoGround} texels looked at, {_wholeGrounded} with ground, {_wholeShadowed} dark; " +
+                           $"{_wholeWmoSeen} WMO + {_wholeM2Seen} M2 placements gathered across the walk; " +
+                           $"{_wholeTilesMissing} tile(s) the WDT promised were not in the archives, {_wholeTilesEmpty} gave no chunks. " +
+                           $"Of the {tiles} tiles walked, {_wholeNoModelsTiles} had no model in reach to cast - open sea and bare grass, whose zero shadow is correct - and {_wholeTilesEmpty} gave no chunks at all. A whole-map bake is not undone by Ctrl+Z - the export writes these tiles, and a later per-chunk bake is still undoable. " +
+                           $"Baked tiles you fly to later draw these bits. {WalkStamp} {WholePace()} {quiet} {refusal}");
+        }
+        else
+        {
+            Diag($"stopped ({WalkStamp}) tiles {tiles} · walked {_wholeDone}/{_wholeTotal} · missing {_wholeTilesMissing} · empty {_wholeTilesEmpty} · no-models tiles {_wholeNoModelsTiles} · quiet tiles {_wholeQuietTiles} · chunks changed {_wholeBakedChunks} · texels {_wholeGrounded + _wholeNoGround} · ground {_wholeGrounded} · none {_wholeNoGround} · dark {_wholeShadowed} · WMO {_wholeWmoSeen} · M2 {_wholeM2Seen} · last fail {_wholeLastFail} · {String.Join(" || ", _wholeQuietList)} · {WholePace()}");
+            Notify?.Invoke($"Whole-map bake stopped: {_wholeDone} of {_wholeTotal} chunks of {tiles} tile(s) of {_mapName} are kept, the tiles past there were left alone. " +
+                           $"Across the walk: {_wholeGrounded} texels had ground, {_wholeNoGround} had none, {_wholeShadowed} settled dark, " +
+                           $"{_wholeWmoSeen} WMO + {_wholeM2Seen} M2 placements gathered; {_wholeTilesMissing} tile(s) the WDT promised were not in the archives and {_wholeTilesEmpty} gave no chunks. " +
+                           $"Of the tiles walked, {_wholeNoModelsTiles} had no model in reach to cast - open sea and bare grass, whose zero shadow is correct. {WalkStamp} {WholePace()} {quiet} {refusal}");
+        }
+        //The loader was parked for the walk; it goes back to what it does on its own afterwards.
+        if (_wdt != null) StartWorker();
+        _wholeQueue.Clear();
+        _wholeLoaded.Clear();
+        _wholeTileX = _wholeTileY = -1;
+        _wholeAdt = null;
+        _wholeDone = 0;
+        _wholeTotal = 0;
+        _wholeTileIdx = 0;
+        _wholeBakedChunks = 0;
+        _wholeBakedTiles = 0;
+        _wholeGrounded = 0;
+        _wholeNoGround = 0;
+        _wholeShadowed = 0;
+        _wholeWmoSeen = 0;
+        _wholeM2Seen = 0;
+        _wholeNoModelsTiles = 0;
+        _wholeQuietTiles = 0;
+        _wholeQuietList.Clear();
+        _bakeCancelled = false;
+    }
+
+    //The scopes that are not a whole-map walk gather their chunks the usual way: the selection the
+    //user clicked, the tiles edited this session, the tiles the view has streamed. A whole-map walk
+    //never comes here - the step that read its tile hands that tile's chunks straight over, and this
+    //is the only place a scope is asked for by name.
+    private bool PrepareScopedShadowBake(BakeScope scope)
+    {
+        return PrepareShadowBake(scope, CollectBakeTargets(scope, null));
+    }
+
+    //The chunks to bake arrive already gathered; the real triangles that can cast on them are found
+    //here, and the work is left on _job. Everything expensive but chunk independent happens here so
+    //the rays can be sliced into frames.
+    //The chunks are handed in rather than looked for here on the walk's own fields: a whole-map walk
+    //of 489 tiles asked this call for chunks and got none for every single one of them, while the
+    //step that had just read the tile printed its array as 16x16 flat 256 with 256 slots filled. The
+    //gather that was supposed to run between the two never printed its own line once, so a step of a
+    //walk now says which chunks it means at the place it can see them, and this call only counts how
+    //many came in.
+    private bool PrepareShadowBake(BakeScope scope, List<(AdtFile Adt, MapChunk Ch)> targets)
+    {
+        if (_terrain == null) { _wholeLastFail = "no terrain renderer to bake into"; return false; }
         MakeCurrent();
 
         float pitch = MathHelper.DegreesToRadians(Math.Clamp(ShadowSunHeight, -80f, 80f));
@@ -408,19 +960,51 @@ public sealed partial class GlViewport
         int subSamples = ShadowHighRes ? Math.Clamp(ShadowHighResSamples, 1, 8) : 1;
         int subThreshold = Math.Clamp(ShadowHighResThreshold, 1, subSamples * subSamples);
         float solidUnder = Math.Max(0f, ShadowSolidUnder);
-        float baseJitter = ShadowJitter ? Math.Clamp(ShadowJitterValue, 0f, 0.1f) : 0f;
         int alphaThreshold = Math.Clamp(ShadowAlphaThreshold, 0, 255);
 
-        //Chunks first: the occluder gather below only parses tiles that can reach these chunks.
-        var targets = CollectBakeTargets(scope);
+        //The count as it arrives here, before anything else can trim it: where the chunks were
+        //gathered prints its own line saying how many it put in the list, and this line says how
+        //many came. The two agreeing means the rays are traced over exactly those chunks; the two
+        //disagreeing means the list lost its contents as it was passed over.
+        if (scope == BakeScope.WholeMap && _wholeTileIdx <= 6)
+            Diag($"collect ({WalkStamp}) tile {_wholeTileIdx} at {_wholeTileX}_{_wholeTileY} · scope {(int)scope} of 4 · targets arriving {targets.Count}");
         if (targets.Count == 0)
         {
-            Notify?.Invoke(scope == BakeScope.SelectedChunks
-                ? "Bake shadows: no chunks selected - click chunks, press Shift+C for the whole tile, or pick the Edited tiles scope."
-                : "Bake shadows: nothing in scope.");
+            var why = scope switch
+            {
+                BakeScope.SelectedChunks => "Bake shadows: no chunks selected - click chunks, press Shift+C for the whole tile, or pick the Edited tiles scope.",
+                //A whole-map walk counts such tiles on its own and says the total once, so one tile
+                //of a thousand does not get its own message.
+                BakeScope.WholeMap => "",
+                _ => "Bake shadows: nothing in scope.",
+            };
+            _wholeLastFail = "no chunks in scope";
+            if (why.Length > 0) Notify?.Invoke(why);
             return false;
         }
-        var wantTiles = BakeTilesInReach(targets, maxDist);
+        //The whole-map walk's own tile is handed to the reach by its key as well as by the object,
+        //so a tile the loader dropped between the steps still gets its WMOs and M2s parsed.
+        var seedX = scope == BakeScope.WholeMap ? _wholeTileX : -1;
+        var seedY = scope == BakeScope.WholeMap ? _wholeTileY : -1;
+        var wantTiles = BakeTilesInReach(targets, maxDist, seedX, seedY);
+        //The tiles to parse geometry out of, as (key, tile) pairs rather than as a walk of the tile
+        //cache: a whole-map bake owns its tile outright, and the cache is a shared, streaming thing
+        //that can have dropped it a moment after the walk read it.
+        var reachTiles = new List<((int X, int Y) Key, AdtFile Tile)>();
+        foreach (var kv in _tileCache)
+            if (kv.Value != null && wantTiles.Contains(kv.Key)) reachTiles.Add((kv.Key, kv.Value));
+        //The tile a whole-map step read is put in by its key whatever the cache holds, because the
+        //cache is streaming and can have dropped it a moment after the read; without it the rays of
+        //that tile have no ground of their own tile to start on. The tile in question is the one the
+        //step itself put in the list, not a field the step also happens to keep.
+        if (scope == BakeScope.WholeMap && targets.Count > 0 && seedX >= 0)
+        {
+            var stepTile = targets[0].Adt;
+            var held = false;
+            foreach (var rt in reachTiles)
+                if (rt.Tile == stepTile) { held = true; break; }
+            if (!held) reachTiles.Add(((seedX, seedY), stepTile));
+        }
 
         //Real triangle occluders: WMO group geometry (local space + world inverse transform).
         var wmoOcc = new List<ShadowOcc>();
@@ -434,10 +1018,10 @@ public sealed partial class GlViewport
         var m2Tpl = new Dictionary<Salmiak.Rendering.DoodadRenderer.CpuModel, ShadowOcc>();
 
         if (ShadowWmos && _wmos != null && _mpq != null)
-            foreach (var kv in _tileCache)
+            foreach (var rt in reachTiles)
             {
-                var a = kv.Value;
-                if (a == null || !wantTiles.Contains(kv.Key)) continue;
+                var a = rt.Tile;
+                if (a == null) continue;
                 foreach (var w in a.Wmos)
                 {
                     if (string.IsNullOrEmpty(w.ModelPath)) continue;
@@ -497,10 +1081,10 @@ public sealed partial class GlViewport
             }
 
         if (ShadowDoodads && _doodads != null)
-            foreach (var kv in _tileCache)
+            foreach (var rt in reachTiles)
             {
-                var a = kv.Value;
-                if (a == null || !wantTiles.Contains(kv.Key)) continue;
+                var a = rt.Tile;
+                if (a == null) continue;
                 foreach (var d in a.Doodads)
                 {
                     if (string.IsNullOrEmpty(d.ModelPath)) continue;
@@ -607,7 +1191,7 @@ public sealed partial class GlViewport
         float texStep = cs / 64f;
         var opt = new ShadowOpt { AlphaTest = ShadowAlphaTest, AlphaThreshold = alphaThreshold,
                                    SkipTransparent = ShadowSkipTransparent, Terrain = ShadowTerrainBlocks,
-                                   Jitter = baseJitter, SubSamples = subSamples, SubThreshold = subThreshold };
+                                   SubSamples = subSamples, SubThreshold = subThreshold };
 
         //The ground each target's rays start on, once per tile rather than per chunk: the box test
         //that gathers a chunk's occluders has to know how high the ground runs, and a texel that sits
@@ -634,29 +1218,82 @@ public sealed partial class GlViewport
 
         var touched = new bool[targets.Count];
         _job = new BakeJob { Targets = targets, Wmos = wmoOcc, M2s = m2Occ, Opt = opt, Rec = rec,
+                             TexGround = new int[targets.Count], TexNoGround = new int[targets.Count],
+                             TexShadow = new int[targets.Count],
                              Touched = touched, Sun = sun, MaxDist = maxDist, Cs = cs, TexStep = texStep,
-                             SubSamples = subSamples, SubThreshold = subThreshold, BaseJitter = baseJitter,
+                             SubSamples = subSamples, SubThreshold = subThreshold,
                              HyLo = hyLo, HyHi = hyHi,
                              Map = _mapName ?? "" };
-        ShadowBakeProgressReset?.Invoke();
+        if (scope == BakeScope.WholeMap)
+        {
+            //The bar of a whole-map bake counts chunks across every tile, so this tile's job is
+            //told what the earlier tiles already finished and how many slots the map has.
+            _job.Whole = true;
+            _job.BaseDone = _wholeDone;
+            _job.TotalChunks = _wholeTotal;
+            Diag($"job ({WalkStamp}) tile {_wholeTileX}_{_wholeTileY}: chunks {targets.Count} · WMO {wmoOcc.Count} · M2 {m2Occ.Count} · reach tiles {reachTiles.Count} · want tiles {wantTiles.Count}");
+            //A tile whose whole million texels come out lit, while its neighbours with the same
+            //number of placements in reach come out with a hundred thousand of them dark, has one
+            //cause left: the box test that picks the placements a chunk may be shadowed by is
+            //dropping them for that tile's chunks. This line measures that instead of guessing at
+            //it - the tile's own ground span, and for three of its chunks how many of the gathered
+            //placements survive that test, plus the verdict of one ray traced from the middle texel
+            //of each of those chunks against exactly that surviving set. The span is printed with
+            //them because it is what the test is measured against.
+            //The first tiles of a walk are probed so the shape of the work reads, and every
+            //sixteenth after that so the tiles the walk called quiet get probed too: a tile
+            //reported as "models gathered, nothing dark" is only worth believing once the box test
+            //and one ray traced against what that test kept have been shown for it, and those tiles
+            //fall on this same gate.
+            if ((_wholeTileIdx <= 6 || _wholeTileIdx % 16 == 0) && targets.Count > 0)
+            {
+                var lo = hyLo[0];
+                var hi = hyHi[0];
+                var text = "";
+                var probes = Math.Min(3, targets.Count);
+                for (int p = 0; p < probes; p++)
+                {
+                    var pick = p == 0 ? 0 : p == 1 ? targets.Count / 2 : targets.Count - 1;
+                    var chp = targets[pick].Ch;
+                    if (chp == null) continue;
+                    var ccp = new Vector3(-chp.Position.Y + cs / 2f, chp.Position.Z, -chp.Position.X + cs / 2f);
+                    var lw = new List<ShadowOcc>();
+                    var lm = new List<ShadowOcc>();
+                    foreach (var m in wmoOcc)
+                        if (BakeNear(ccp, hyLo[pick], hyHi[pick], cs, maxDist, sun, 0f, m)) lw.Add(m);
+                    foreach (var m in m2Occ)
+                        if (BakeNear(ccp, hyLo[pick], hyHi[pick], cs, maxDist, sun, 0f, m)) lm.Add(m);
+                    var blocked = "-";
+                    var at = "";
+                    var gy = HeightAtGL(-chp.Position.Y + 32.5f * texStep, -chp.Position.X + 32.5f * texStep);
+                    if (float.IsFinite(gy))
+                    {
+                        var rayFrom = new Vector3(-chp.Position.Y + 32.5f * texStep, gy + 0.3f, -chp.Position.X + 32.5f * texStep);
+                        var far = 0f;
+                        var hitAny = SunRayOccluded(opt, rayFrom, sun, maxDist, lw, lm, 0, false, out far);
+                        blocked = hitAny ? "yes" : "no";
+                        at = $" · first hit at {far}";
+                    }
+                    text += $" · chunk {pick}: local WMO {lw.Count} · local M2 {lm.Count} · middle texel ground {gy} · blocked {blocked}{at}";
+                }
+                Diag($"reach ({WalkStamp}) tile {_wholeTileX}_{_wholeTileY}: ground span {lo} .. {hi} · chunks probed {probes}{text}");
+            }
+            //Resetting here would empty a bar that is already part way across the map.
+        }
+        else ShadowBakeProgressReset?.Invoke();
         return true;
     }
 
     //Chunks the bake scope covers; an empty selection never widens to the whole map.
-    private List<(AdtFile Adt, MapChunk Ch)> CollectBakeTargets(BakeScope scope)
+    private List<(AdtFile Adt, MapChunk Ch)> CollectBakeTargets(BakeScope scope, AdtFile? wholeTile)
     {
         var seen = new HashSet<MapChunk>();
         var targets = new List<(AdtFile Adt, MapChunk Ch)>();
-        void AddTile(AdtFile a)
-        {
-            if (a == null) return;
-            for (int cy = 0; cy < AdtFile.ChunksPerSide; cy++)
-                for (int cx = 0; cx < AdtFile.ChunksPerSide; cx++)
-                {
-                    var ch = a.Chunks[cy, cx];
-                    if (ch != null && seen.Add(ch)) targets.Add((a, ch));
-                }
-        }
+        //Each tile that gets walked prints its own numbers inside WalkTileChunks, where the counters
+        //of that walk are kept: the gather line used to print them from here, and a print at this
+        //distance read them as their declared values (tiles tried 0 of a walk that had run), which
+        //made a walk that ran look like one that never started. One print per tile walked, at the
+        //place that knows, and the gather line only carries what it holds itself.
         if (scope == BakeScope.SelectedChunks)
         {
             foreach (var k in _bakeChunks)
@@ -669,29 +1306,109 @@ public sealed partial class GlViewport
             //An empty selection stays empty: the caller refuses such a bake instead of widening it
             //to the whole map, because these users asked for chunks they picked.
         }
-        else if (scope == BakeScope.EditedTiles) foreach (var a in _editedTiles.Values) if (a != null) AddTile(a);
-        else foreach (var kv in _tileCache) if (kv.Value != null) AddTile(kv.Value);
+        else if (scope == BakeScope.EditedTiles) foreach (var a in _editedTiles.Values) if (a != null) WalkTileChunks(a, seen, targets, "edited tile");
+        else if (scope == BakeScope.WholeMap)
+        {
+            //Three sources for this tile's chunks, tried in order: the tile the step before this
+            //read out of the archives and handed over as a parameter, the cache's entry for the
+            //walk's key, and the field the walk keeps. Whichever carries chunks is what the rays get,
+            //and WalkTileChunks prints its own line naming the source it was handed and what that
+            //tile's array held, so the file says which of the three was tried and rules out the rest
+            //by what it found - a tile that came in as nothing at all prints differently from one
+            //whose array held no chunks.
+            if (wholeTile != null) WalkTileChunks(wholeTile, seen, targets, "handed over");
+            if (targets.Count == 0 && _wholeTileX >= 0)
+            {
+                if (_tileCache.TryGetValue((_wholeTileX, _wholeTileY), out var wt) && wt != null)
+                    WalkTileChunks(wt, seen, targets, "cache entry for the key");
+                else if (_wholeTileIdx <= 2)
+                    Notify?.Invoke($"Bake shadows: the whole-map walk is on tile {_wholeTileX}_{_wholeTileY} but the cache holds nothing for it - the tile was read and then dropped, so its chunks never reached the rays.");
+            }
+            if (targets.Count == 0 && _wholeAdt != null) WalkTileChunks(_wholeAdt, seen, targets, "the walk's own field");
+        }
+        else foreach (var kv in _tileCache) if (kv.Value != null) WalkTileChunks(kv.Value, seen, targets, "streamed tile");
+        //What the gather itself holds: the scope it was asked for, whether a tile was handed over at
+        //all, and how many chunk pairs it is returning. The per-tile numbers live in the walk's own
+        //line, printed where its counters are; this line only carries the two things this scope owns,
+        //which is what tells a walk that found no chunks from a gather that never got them.
+        if (scope == BakeScope.WholeMap && _wholeTileIdx <= 6)
+        {
+            var handed = wholeTile != null ? "yes" : "no";
+            var line = $"gather ({WalkStamp}) tile {_wholeTileIdx} at {_wholeTileX}_{_wholeTileY} · scope {(int)scope} of 4 · param tile {handed} · returning chunks {targets.Count}";
+            Notify?.Invoke(line);
+            Diag(line);
+        }
         return targets;
+    }
+
+    //One tile's chunks put into the bake's target list, walking the tile's own array by its own
+    //dimensions, and the numbers about that walk printed here, where they are kept: the tile's
+    //dimensions and flat length, how many of its slots held a chunk and how many held nothing, what
+    //the seen set refused because the chunk was already in for another tile, and how many pairs are
+    //going out. Printing at this point is the whole point of the diagnosis: the same numbers printed
+    //further away read back as their declared values, which made a walk that had run look like one
+    //that never started. The walk names the source it was given, so the three sources of a whole-map
+    //step can be told apart in the file.
+    private void WalkTileChunks(AdtFile? a, HashSet<MapChunk> seen, List<(AdtFile Adt, MapChunk Ch)> targets, string source)
+    {
+        var tried = 0;
+        var held = 0;
+        var empty = 0;
+        var dupes = 0;
+        var taken = 0;
+        var dim0 = 0;
+        var dim1 = 0;
+        var flat = 0;
+        if (a != null)
+        {
+            tried = 1;
+            var grid = a.Chunks;
+            dim0 = grid.GetLength(0);
+            dim1 = grid.GetLength(1);
+            flat = grid.Length;
+            for (int cy = 0; cy < dim0; cy++)
+                for (int cx = 0; cx < dim1; cx++)
+                {
+                    var ch = grid[cy, cx];
+                    if (ch == null) { empty++; continue; }
+                    held++;
+                    if (seen.Add(ch)) { taken++; targets.Add((a, ch)); }
+                    else dupes++;
+                }
+        }
+        if (_wholeTileIdx <= 6 || _wholeTileIdx % 16 == 0)
+            Diag($"walk ({WalkStamp}) {source} · tiles tried {tried} · chunk array {dim0}x{dim1} flat {flat} · slots walked {empty + held} · holding a chunk {held} · holding nothing {empty} · already in for another tile {dupes} · chunk(s) taken {taken} · list now {targets.Count}");
     }
 
     //Tiles whose geometry can reach those chunks: the tiles the chunks live in, padded by the ray
     //length because a shadow crosses a tile border. Only these get their WMO/M2 geometry parsed,
     //which is what keeps baking a handful of chunks snappy in a streamed map. One tile is 533 yd,
     //so any reach up to that (the sidebar's 250 default included) still pads by exactly one ring.
-    private HashSet<(int X, int Y)> BakeTilesInReach(List<(AdtFile Adt, MapChunk Ch)> targets, float maxDist)
+    private HashSet<(int X, int Y)> BakeTilesInReach(List<(AdtFile Adt, MapChunk Ch)> targets, float maxDist,
+                                                     int seedX, int seedY)
     {
         const float tileSize = AdtFile.TileSize;
         int pad = (int)Math.Ceiling(Math.Max(1f, maxDist) / tileSize) + 1;
         var want = new HashSet<(int X, int Y)>();
+        void PadAround(int tx, int ty)
+        {
+            for (int dy = -pad; dy <= pad; dy++)
+                for (int dx = -pad; dx <= pad; dx++)
+                    want.Add((tx + dx, ty + dy));
+        }
         foreach (var t in targets)
             foreach (var kv in _tileCache)
             {
                 if (kv.Value != t.Adt) continue;
                 var (tx, ty) = kv.Key;
-                for (int dy = -pad; dy <= pad; dy++)
-                    for (int dx = -pad; dx <= pad; dx++)
-                        want.Add((tx + dx, ty + dy));
+                PadAround(tx, ty);
             }
+        //The tile a whole-map walk is baking is padded by the key it is on, not by the object the
+        //cache holds for it: the streaming loader is free to drop a tile the walk opened, and a
+        //tile that is no longer in the cache is invisible to the identity walk above, which leaves
+        //the rays of that tile with no tile to cast against at all - the cheapest thing a step can
+        //do, and the one that let a whole map count its slots in seconds.
+        if (seedX >= 0 && seedY >= 0) PadAround(seedX, seedY);
         return want;
     }
 
@@ -713,20 +1430,18 @@ public sealed partial class GlViewport
         var maxDist = j.MaxDist;
         var subSamples = j.SubSamples;
         var subThreshold = j.SubThreshold;
-        var baseJitter = j.BaseJitter;
         var from = j.Index;
         var to = slice < 0 ? targets.Count : Math.Min(targets.Count, from + slice);
         j.Index = to;
 
         //One progress event per slice, fired here rather than from the chunk workers: this runs on
         //the window's render thread, so the queued update reaches the sidebar bar at the frame end.
-        if (to > from) ShadowBakeProgress?.Invoke(to, targets.Count);
+        //A whole-map job reports where its own chunks land inside the whole map's slot count, so
+        //the bar reads as the continent rather than as the tile it happens to be holding.
+        if (to > from) ShadowBakeProgress?.Invoke(j.BaseDone + to, j.TotalChunks > 0 ? j.TotalChunks : targets.Count);
 
-        //How far a soft pass may swing a ray sideways along the reach, in units of the reach: the
-        //jittered sub-samples fan around the straight sun ray, so the box cull per chunk below has
-        //to hold that fan as well. Rays of a bake that keeps the sun exact have none at all.
-        var dev = baseJitter > 0f ? Math.Min(0.5f, Math.Max(0.02f, baseJitter * maxDist * 0.5f)) : 0f;
-
+        //Every ray of this bake runs along the sun exactly, so the box cull per chunk below has only
+        //the straight segment to hold.
         System.Threading.Tasks.Parallel.For(from, to, i =>
         {
             var ch = targets[i].Ch;
@@ -746,9 +1461,9 @@ public sealed partial class GlViewport
             var localW = new List<ShadowOcc>();
             var localM = new List<ShadowOcc>();
             foreach (var m in wmoOcc)
-                if (BakeNear(cc, hy0, hy1, cs, maxDist, sun, dev, m)) localW.Add(m);
+                if (BakeNear(cc, hy0, hy1, cs, maxDist, sun, 0f, m)) localW.Add(m);
             foreach (var m in m2Occ)
-                if (BakeNear(cc, hy0, hy1, cs, maxDist, sun, dev, m)) localM.Add(m);
+                if (BakeNear(cc, hy0, hy1, cs, maxDist, sun, 0f, m)) localM.Add(m);
 
             var old = ch.ShadowMap;
             var map = old != null ? (byte[])old.Clone() : new byte[4096];
@@ -757,8 +1472,12 @@ public sealed partial class GlViewport
             //4096 rays on a single core, while a whole tile's chunks already fill the pool by
             //themselves. Bands write disjoint row ranges of map, so the grid stays race-free.
             var bands = Math.Clamp(16 / Math.Max(1, to - from), 1, 16);
+            //Each band counts its own texels into its own slots, which is what keeps the same
+            //race-free rule for the walk-out counters.
+            var cnt = new int[bands * 3];
             System.Threading.Tasks.Parallel.For(0, bands, b =>
             {
+                int gCnt = 0, nCnt = 0, sCnt = 0;
                 for (int row = b * 64 / bands; row < (b + 1) * 64 / bands; row++)
                 for (int col = 0; col < 64; col++)
                 {
@@ -775,6 +1494,7 @@ public sealed partial class GlViewport
                         //keeps a bake total: every texel of every selected chunk gets a verdict, so
                         //stale shadow cannot hide behind a skipped texel.
                         if (map[idx] != 0) map[idx] = 0;
+                        nCnt++;
                         continue;
                     }
 
@@ -785,6 +1505,7 @@ public sealed partial class GlViewport
                     //starts, and the sole texels left out are those with no height to start at.
                     var origin = new Vector3(gx, gy + 0.3f, gz);
                     bool shadowed = false;
+                    gCnt++;
                     if (!(opt.Terrain && TerrainBlocksRay(origin, sun, 32f)))
                     {
                         float dist = float.MaxValue;
@@ -800,7 +1521,6 @@ public sealed partial class GlViewport
                             //what makes a crown read like the client's own shadow rather than a solid
                             //blob, and it is only ever asked of leaves, never of a small solid prop.
                             int totalHits = 0;
-                            float nearest = float.MaxValue;
                             float cell = texStep / subSamples;
                             //The walk stops as soon as the limit is met: the rays after it could only
                             //agree, and tracing them would buy nothing.
@@ -811,29 +1531,41 @@ public sealed partial class GlViewport
                                 float pz = gz + (sy + 0.5f - subSamples * 0.5f) * cell;
                                 float py = HeightAtGL(px, pz);
                                 if (float.IsNaN(py)) continue;
+                                //Only the starting point moves: every sub-ray still runs along the
+                                //sun exactly, so the texel reads as the spread of its own ground
+                                //cell rather than as a fan of directions.
                                 var sub = new Vector3(px, py + 0.3f, pz);
-                                var dir = sun;
-                                if (baseJitter > 0f) dir = JitterBake(dir, (sy * subSamples) + sx, nearest, baseJitter);
                                 float hd;
-                                if (SunRayOccluded(opt, sub, dir, maxDist, localW, localM, 1, true, out hd))
-                                {
+                                if (SunRayOccluded(opt, sub, sun, maxDist, localW, localM, 1, true, out hd))
                                     totalHits++;
-                                    if (hd > 0f && hd < nearest) nearest = hd;
-                                }
                             }
                             if (totalHits >= subThreshold) shadowed = true;
                         }
                         else if (!shadowed) shadowed = SunRayOccluded(opt, origin, sun, maxDist, localW, localM, 1, true, out dist);
                     }
 
+                    if (shadowed) sCnt++;
                     byte val = shadowed ? (byte)255 : (byte)0;
                     if (old == null ? val == 0 : old[idx] == val) continue;
                     map[idx] = val;
                 }
+                //The band's own counts go into its own slots of the shared array, which is what keeps
+                //the rule the bands were cut by: each owns a disjoint set of rows, so no two of them
+                //ever write the same slot, and the chunk's counters can be summed once afterwards.
+                cnt[b * 3] = gCnt; cnt[b * 3 + 1] = nCnt; cnt[b * 3 + 2] = sCnt;
             });
 
             //What moved comes from diffing the grid once instead of a flag inside the ray loop,
             //because the bands write it at the same time. 4096 bytes is nothing next to the rays.
+            if (j.TexGround != null && i < j.TexGround.Length)
+            {
+                int gs = 0, ns = 0, ss = 0;
+                for (int b = 0; b < bands; b++)
+                {
+                    gs += cnt[b * 3]; ns += cnt[b * 3 + 1]; ss += cnt[b * 3 + 2];
+                }
+                j.TexGround[i] = gs; j.TexNoGround[i] = ns; j.TexShadow[i] = ss;
+            }
             bool changedAny = false;
             bool any = false;
             for (int k = 0; k < 4096; k++)
@@ -856,7 +1588,9 @@ public sealed partial class GlViewport
         var targets = j.Targets;
 
         //Finish the progress bar: the last event always lands after the workers queued their own.
-        ShadowBakeProgress?.Invoke(targets.Count, targets.Count);
+        //A cancelled bake does not fill it, since the chunks past where the rays stopped never got
+        //a verdict of their own and a green bar would read as a bake that ran to the end.
+        if (!_bakeCancelled) ShadowBakeProgress?.Invoke(targets.Count, targets.Count);
 
         int baked = 0;
         var dirty = new HashSet<AdtFile>();
@@ -875,6 +1609,7 @@ public sealed partial class GlViewport
         Notify?.Invoke($"Ray-baked {baked} of {targets.Count} chunk(s) ({j.Wmos.Count} WMO + {j.M2s.Count} M2 occluders, " +
                        $"sun height {ShadowSunHeight}°, rotation {ShadowSunRotation}°, max {ShadowMaxDistance} yd). Ctrl+Z undoes.");
         _job = null;
+        _bakeCancelled = false;
         return baked;
     }
 
@@ -884,6 +1619,24 @@ public sealed partial class GlViewport
     //enormous slice. Sizing by milliseconds keeps the bar moving and the redraws cheap.
     private void StepBakeFrame()
     {
+        //The user asked this bake to stop. The work already spent is kept, which for a whole-map
+        //walk means every tile that finished already handed over its bits: only the tile in the
+        //middle of its chunks is left half-baked, and that tile's chunks keep what they settled on.
+        if (_cancelAsked && (_job != null || _bakeQueued || _bakeWholeMap))
+        {
+            _cancelAsked = false;
+            _bakeQueued = false;
+            _bakeQueuedIdleDrawn = false;
+            _bakeCancelled = true;
+            if (_job != null)
+            {
+                if (_job.Whole) FinishWholeTile();
+                else FinishShadowBake();
+            }
+            if (_bakeWholeMap) FinishWholeMapBake();
+            return;
+        }
+
         //A queued bake gets one frame of its own, with no rays and no gather in it: that frame is
         //what draws the empty blue bar and the "Preparing models" label the click asked for, and the
         //gather then costs the next frame while the sidebar still reads the same way.
@@ -898,7 +1651,26 @@ public sealed partial class GlViewport
             var scope = _queuedScope;
             _bakeQueued = false;
             _bakeQueuedIdleDrawn = false;
-            PrepareShadowBake(scope);
+            //A whole-map bake gathers nothing here: its first tile is opened by the turn below,
+            //which reads that tile and its ring and hands the ordinary job machinery the chunks.
+            if (scope != BakeScope.WholeMap) PrepareScopedShadowBake(scope);
+            return;
+        }
+
+        //A whole-map walk takes its turns between tiles: with no job waiting, the next tile of the
+        //queue is opened and its job is built, and the ordinary slice machinery below then walks its
+        //64 chunks over the next few frames. One tile per frame is enough: reading and parsing one
+        //ADT plus gathering its ring is the heavier part of a tile's cost on its own.
+        if (_bakeWholeMap && _job == null)
+        {
+            if (_wholeTileIdx >= _wholeQueue.Count) { FinishWholeMapBake(); return; }
+            var (tx, ty) = _wholeQueue[_wholeTileIdx++];
+            if (!PrepareWholeTileBake(tx, ty))
+            {
+                //Nothing to trace in this tile; the frame ends here and the next one takes the next
+                //tile, so a map of empty tiles still walks its queue at a tile a frame.
+                ShadowBakeProgress?.Invoke(_wholeDone, _wholeTotal);
+            }
             return;
         }
 
@@ -907,11 +1679,12 @@ public sealed partial class GlViewport
         if (j.Map != _mapName)
         {
             _job = null;
+            if (_bakeWholeMap) FinishWholeMapBake();
             Notify?.Invoke("Bake shadows: the map changed while rays were running, that bake was dropped.");
             return;
         }
         int remaining = j.Targets.Count - j.Index;
-        if (remaining <= 0) { FinishShadowBake(); return; }
+        if (remaining <= 0) { if (j.Whole) FinishWholeTile(); else FinishShadowBake(); return; }
         //First slice still guesses from the chunk count; afterwards it comes from measured cost.
         int slice = j.Slice > 0 ? j.Slice : Math.Max(1, remaining / 40);
         slice = Math.Min(slice, remaining);
@@ -921,14 +1694,13 @@ public sealed partial class GlViewport
         //Scale the next slice to about 12 ms of rays, which keeps a frame's worth of bake near the
         //frame budget whatever the chunks happen to cost in this part of the map.
         j.Slice = Math.Clamp((int)(slice * 12d / spent + 0.5d), 1, 1024);
-        if (j.Index >= j.Targets.Count) FinishShadowBake();
+        if (j.Index >= j.Targets.Count) { if (j.Whole) FinishWholeTile(); else FinishShadowBake(); }
     }
 
     private sealed class ShadowOpt
     {
         public bool AlphaTest, SkipTransparent, Terrain;
         public int AlphaThreshold, SubSamples, SubThreshold;
-        public float Jitter;
     }
 
     private sealed class ShadowOcc
@@ -1255,14 +2027,6 @@ public sealed partial class GlViewport
         if (!(mn <= mx)) { mn = 0f; mx = 0f; }
         //The margin is the ray's own lift plus the texels that lean over the tile's own edge.
         return (mn - 1f, mx + 1f);
-    }
-
-    private static Vector3 JitterBake(Vector3 dir, int seed, float dist, float baseJitter)
-    {
-        float amt = dist > 0f && dist < float.MaxValue ? baseJitter * dist : 0.02f;
-        if (amt <= 0f) return dir;
-        var j = dir + new Vector3(MathF.Sin(seed * 1.234f), MathF.Cos(seed * 5.678f), MathF.Sin(seed * 9.012f)) * amt;
-        return j.X * j.X + j.Y * j.Y + j.Z * j.Z < 1e-9f ? dir : Vector3.Normalize(j);
     }
 
     private bool TerrainBlocksRay(Vector3 origin, Vector3 dir, float maxT)
