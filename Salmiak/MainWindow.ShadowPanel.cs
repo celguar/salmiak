@@ -52,7 +52,9 @@ public partial class MainWindow
             return t;
         }
 
-        System.Windows.Controls.Slider Make(string label, int k, double min, double max, string unit)
+        //The unit is not passed in: the line above each slider is printed by ShText, which knows that
+        //a hit limit is meant as "8 of 9 rays" rather than as the bare number the thumb sits at.
+        System.Windows.Controls.Slider Make(string label, int k, double min, double max)
         {
             double v = ShGet(k);
             var head = new System.Windows.Controls.TextBlock
@@ -67,8 +69,11 @@ public partial class MainWindow
             };
             sl.ValueChanged += (_, ev) =>
             {
-                head.Text = $"{label}: {ev.NewValue:F0}{unit}";
+                //Write first and print what the viewport settled on, so a control never shows a
+                //number the bake cannot reach: the hit limit in particular is capped at the ray
+                //count the softness gives.
                 ShSet(k, ev.NewValue);
+                head.Text = $"{label}: {ShText(k)}";
             };
             col.Children.Add(head);
             col.Children.Add(sl);
@@ -124,6 +129,12 @@ public partial class MainWindow
         Section("Bake options");
         MakeCheck("Doodad shadows (M2)", 0);
         MakeCheck("Alpha-test foliage", 1);
+        //Says which layers the ray count on the sliders below is asked of: on means only the layers
+        //whose picture really has holes in it, so a trunk, a crate or an alpha-flagged layer drawn
+        //from a solid picture keeps the one-ray shadow that makes its blob dense. Off puts every
+        //alpha-flagged layer through the count, which is how the bake behaved before.
+        var cbSeeThrough = MakeCheck("Soften see-through layers only", 8);
+        cbSeeThrough.ToolTip = "On: the softness and hit limit below are asked only of the layers whose texture really has holes - leaves, a lattice, a torn banner. Bark, a slatted fence, a picture with no transparent pixel in it blocks light from a single ray the way a wall does, so a small prop keeps a dense shadow while a tree crown stays thin. Off: every alpha-flagged layer goes through the ray count, which thins the shadow of every doodad with leaves on it.";
         MakeCheck("Skip transparent", 5);
         MakeCheck("Slopes block sun", 6);
         MakeCheck("Soft shadows (slow)", 2);
@@ -131,13 +142,20 @@ public partial class MainWindow
         MakeCheck("Keep existing shadows", 4);
 
         Section("Sun & rays");
-        Make("Sun height", 0, -80, 80, "°");
-        Make("Sun rotation", 1, 0, 360, "°");
-        Make("Max length", 2, 20, 600, " yd");
-        Make("Alpha cutoff", 3, 0, 255, "");
-        Make("Softness", 4, 1, 8, "x");
-        Make("Hit limit", 5, 1, 48, "");
-        Make("Jitter", 6, 0, 40, " ‰");
+        Make("Sun height", 0, -80, 80);
+        Make("Sun rotation", 1, 0, 360);
+        Make("Max length", 2, 20, 600);
+        Make("Alpha cutoff", 3, 0, 255);
+        Make("Softness", 4, 1, 8);
+        var slLimit = Make("Hit limit", 5, 1, 64);
+        //The readout next to it is capped at the ray count the Softness slider gives, so the tooltip
+        //has to say what the two together ask for.
+        slLimit.ToolTip = "How many of the Softness rays have to hit a see-through layer before the texel is shadowed. 3x means 3x3 = 9 rays, so 8 of 9 lets a single leaf hole through and matches the shadow the client has under a tree. Only the see-through layers use this count: walls, trunks, crates and any layer whose picture has no holes block light from a single ray. The readout shows the limit the bake can reach, so a number past the ray count reads as the ray count.";
+        Make("Jitter", 6, 0, 40);
+        //Size is the blunt version of the same idea the texture coverage gives: a model whose whole
+        //box is a few texels wide has a shadow too small for a ray count to mean anything in.
+        var slSolid = Make("Solid under", 7, 0, 12);
+        slSolid.ToolTip = "A model or WMO group this small blocks light from a single ray whatever its textures are, because its shadow is only a couple of texels wide and a ray count there would only make it thinner. 0 leaves every model to the pass its textures ask for, which is what the see-through-only checkbox already decides by picture rather than by size. 2 yd is enough to give a small prop a solid shadow.";
 
         _shadowBakeButton = new System.Windows.Controls.Button
         {
@@ -191,13 +209,23 @@ public partial class MainWindow
             3 => _viewport.ShadowAlphaThreshold,
             4 => _viewport.ShadowHighResSamples,
             5 => _viewport.ShadowHighResThreshold,
-            _ => _viewport.ShadowJitterValue * 100d,
+            6 => _viewport.ShadowJitterValue * 100d,
+            _ => _viewport.ShadowSolidUnder,
         });
     }
 
     private string ShText(int k)
     {
         if (_viewport == null) return "";
+        if (k == 5)
+        {
+            //Say what the bake can reach rather than what the thumb sits at: a limit past the ray
+            //count asks for a hit that cannot happen, and printing it would read as a broken control.
+            var n = Math.Clamp(_viewport.ShadowHighResSamples, 1, 8);
+            var rays = n * n;
+            var lim = Math.Clamp(_viewport.ShadowHighResThreshold, 1, rays);
+            return $"{lim} of {rays} rays";
+        }
         int v = k switch
         {
             0 => (int)_viewport.ShadowSunHeight,
@@ -206,12 +234,13 @@ public partial class MainWindow
             3 => _viewport.ShadowAlphaThreshold,
             4 => _viewport.ShadowHighResSamples,
             5 => _viewport.ShadowHighResThreshold,
-            _ => (int)Math.Round(_viewport.ShadowJitterValue * 100f),
+            6 => (int)Math.Round(_viewport.ShadowJitterValue * 100f),
+            _ => (int)Math.Round(_viewport.ShadowSolidUnder),
         };
         return k switch
         {
             0 => $"{v}°",  1 => $"{v}°",  2 => $"{v} yd",  3 => $"{v}",
-            4 => $"{v}x",  5 => $"{v}",  _ => $"{v} ‰",
+            4 => $"{v}x",  5 => $"{v}",  6 => $"{v} ‰", _ => $"{v} yd",
         };
     }
 
@@ -227,6 +256,7 @@ public partial class MainWindow
             case 4: _viewport.ShadowHighResSamples = (int)v; break;
             case 5: _viewport.ShadowHighResThreshold = (int)v; break;
             case 6: _viewport.ShadowJitterValue = (float)(v / 100d); break;
+            case 7: _viewport.ShadowSolidUnder = (float)v; break;
         }
     }
 
@@ -242,7 +272,8 @@ public partial class MainWindow
             4 => _viewport.ShadowKeepOld,
             5 => _viewport.ShadowSkipTransparent,
             6 => _viewport.ShadowTerrainBlocks,
-            _ => _viewport.ShadowHighlight,
+            7 => _viewport.ShadowHighlight,
+            _ => _viewport.ShadowSoftSeeThroughOnly,
         });
     }
 
@@ -259,6 +290,7 @@ public partial class MainWindow
             case 5: _viewport.ShadowSkipTransparent = v; break;
             case 6: _viewport.ShadowTerrainBlocks = v; break;
             case 7: _viewport.ShadowHighlight = v; break;
+            case 8: _viewport.ShadowSoftSeeThroughOnly = v; break;
         }
     }
 

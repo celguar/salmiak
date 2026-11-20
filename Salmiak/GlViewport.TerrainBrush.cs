@@ -107,10 +107,26 @@ public sealed partial class GlViewport
     public bool ShadowHighRes { get; set; }
 
     [System.ComponentModel.DesignerSerializationVisibility(System.ComponentModel.DesignerSerializationVisibility.Hidden)]
+    //Sub-texel rays per texel side: 3 means a 3x3 set of rays across the texel, so 9 rays.
     public int ShadowHighResSamples { get; set; } = 3;
 
     [System.ComponentModel.DesignerSerializationVisibility(System.ComponentModel.DesignerSerializationVisibility.Hidden)]
-    public int ShadowHighResThreshold { get; set; } = 1;
+    //How many of those rays have to hit for the texel to be shadowed, so 8 of a 3x3 set lets one
+    //ray's worth of leaf holes through. Capped at samples x samples when the bake is prepared.
+    public int ShadowHighResThreshold { get; set; } = 8;
+
+    [System.ComponentModel.DesignerSerializationVisibility(System.ComponentModel.DesignerSerializationVisibility.Hidden)]
+    //Only the layers whose texture really has holes go through the ray count above. A layer that is
+    //flagged alpha-test but whose picture is opaque - bark, a slatted fence, a wire - blocks light
+    //from a single ray, like a WMO wall does, which is what keeps a small prop's shadow solid while
+    //a tree crown stays thin. Unchecking puts every alpha-flagged layer back into the ray count.
+    public bool ShadowSoftSeeThroughOnly { get; set; } = true;
+
+    [System.ComponentModel.DesignerSerializationVisibility(System.ComponentModel.DesignerSerializationVisibility.Hidden)]
+    //A whole model whose box is smaller than this blocks light from a single ray whatever its
+    //textures are, because its shadow is only a few texels wide and a ray count there would only
+    //thin it by accident. 0 leaves every model to the pass its textures ask for.
+    public float ShadowSolidUnder { get; set; }
 
     [System.ComponentModel.DesignerSerializationVisibility(System.ComponentModel.DesignerSerializationVisibility.Hidden)]
     public bool ShadowJitter { get; set; }
@@ -385,8 +401,13 @@ public sealed partial class GlViewport
         //the shadows the 1.12 client has, the way WoW Viewer's own defaults do.
         var sun = new Vector3(-MathF.Sin(pitch), MathF.Cos(pitch) * MathF.Cos(yaw), -MathF.Cos(pitch) * MathF.Sin(yaw));
         float maxDist = Math.Max(10f, ShadowMaxDistance);
-        int subSamples = ShadowHighRes ? Math.Clamp(ShadowHighResSamples, 2, 8) : 1;
-        int subThreshold = Math.Clamp(ShadowHighResThreshold, 1, 16);
+        //The rays one texel gets: samples x samples of them, and the texel is shadowed once
+        //subThreshold of those hit, so 8 of 3x3 lets a single leaf hole through. Clamped to the set
+        //the bake can actually reach: a limit past the number of rays would ask for a hit that
+        //cannot happen, which is how a 4x set with a limit of 15 used to lose shadows.
+        int subSamples = ShadowHighRes ? Math.Clamp(ShadowHighResSamples, 1, 8) : 1;
+        int subThreshold = Math.Clamp(ShadowHighResThreshold, 1, subSamples * subSamples);
+        float solidUnder = Math.Max(0f, ShadowSolidUnder);
         float baseJitter = ShadowJitter ? Math.Clamp(ShadowJitterValue, 0f, 0.1f) : 0f;
         int alphaThreshold = Math.Clamp(ShadowAlphaThreshold, 0, 255);
 
@@ -463,7 +484,11 @@ public sealed partial class GlViewport
                         if (wb.Length < 6) continue;
                         var wcen = new Vector3((wb[0] + wb[3]) * 0.5f, (wb[1] + wb[4]) * 0.5f, (wb[2] + wb[5]) * 0.5f);
                         var wdi = new Vector3(wb[3] - wb[0], wb[4] - wb[1], wb[5] - wb[2]);
-                        wmoOcc.Add(new ShadowOcc { W = true, WC = wcen, WR = Math.Max(2f, wdi.Length * 0.5f), Scale = 1f, Inv = winv,
+                        //A group this small is only a few texels wide on the ground, so its shadow
+                        //is asked for by one ray whatever its textures are: counting rays there would
+                        //only make the blob thinner and let a post or a small gate lose its shadow.
+                        wmoOcc.Add(new ShadowOcc { W = true, SolidForced = solidUnder > 0f && Math.Max(Math.Max(wdi.X, wdi.Y), wdi.Z) <= solidUnder,
+                                                   WC = wcen, WR = Math.Max(2f, wdi.Length * 0.5f), Scale = 1f, Inv = winv,
                                                    V = tpl.V, Idx = tpl.Idx, Stride = tpl.Stride,
                                                    Ranges = tpl.Ranges, BBox = tpl.BBox,
                                                    LB = tpl.LB, WB = wb, Grid = tpl.Grid });
@@ -517,7 +542,9 @@ public sealed partial class GlViewport
                     var wcen = new Vector3((wb[0] + wb[3]) * 0.5f, (wb[1] + wb[4]) * 0.5f, (wb[2] + wb[5]) * 0.5f);
                     var wdi = new Vector3(wb[3] - wb[0], wb[4] - wb[1], wb[5] - wb[2]);
                     float dr = Math.Max(0.5f, mrad * Math.Abs(d.Scale));
-                    m2Occ.Add(new ShadowOcc { W = false, WC = wcen, WR = Math.Max(dr, wdi.Length * 0.5f), Inv = dxf.Inverted(),
+                    m2Occ.Add(new ShadowOcc { W = false, SolidForced = solidUnder > 0f &&
+                                                Math.Max(Math.Max(wdi.X, wdi.Y), wdi.Z) <= solidUnder,
+                                                WC = wcen, WR = Math.Max(dr, wdi.Length * 0.5f), Inv = dxf.Inverted(),
                                               Scale = Math.Abs(d.Scale) < 1e-4f ? 1f : d.Scale,
                                               V = tpl.V, Idx = tpl.Idx, Stride = tpl.Stride,
                                               Ranges = tpl.Ranges, BBox = tpl.BBox,
@@ -525,18 +552,44 @@ public sealed partial class GlViewport
                 }
             }
 
-        //Textures that block light: alpha coverage on a coarse grid (skip-transparent heuristic).
-        var texBlocks = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
+        //What each texture layer is made of, decided once per texture and per layer: how much of it
+        //is opaque enough to block light at all (the skip-transparent heuristic), and whether it is
+        //see-through, which is what the soft ray count is applied to. A layer flagged alpha-test but
+        //drawn from an opaque picture - bark, a slatted fence, a wire - is not see-through, so it
+        //blocks from a single ray the way a wall does, and a tree's crown is left to the rays while
+        //its trunk is not. ShadowSoftSeeThroughOnly off calls every flagged layer see-through, which
+        //is how the bake behaved before, when all of a doodad went through the ray count.
+        var texCover = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
         foreach (var lst in new[] { wmoOcc, m2Occ })
             foreach (var m in lst)
+            {
+                bool anySt = false, anySolid = false;
                 foreach (var r in m.Ranges)
                 {
                     r.Blocks = true;
-                    if (!r.Alpha || r.TW <= 0) continue;
-                    if (!texBlocks.TryGetValue(r.Tex, out var ok))
-                        texBlocks[r.Tex] = ok = AlphaCoverage(r.Rgba, r.TW, r.TH, alphaThreshold);
-                    r.Blocks = ok;
+                    r.SeeThrough = false;
+                    if (!r.Alpha || r.Rgba == null || r.TW <= 0)
+                    {
+                        //Flagged but no pixels to sample: nothing can be asked of it, so it blocks
+                        //fully; only the old all-flagged-is-soft mode sends it to the ray count.
+                        r.SeeThrough = r.Alpha && !ShadowSoftSeeThroughOnly;
+                    }
+                    else
+                    {
+                        if (!texCover.TryGetValue(r.Tex, out var cov))
+                            texCover[r.Tex] = cov = AlphaCoveragePercent(r.Rgba, r.TW, r.TH, alphaThreshold);
+                        r.Blocks = cov >= 3;
+                        r.SeeThrough = !ShadowSoftSeeThroughOnly || cov < 99;
+                    }
+                    if (r.SeeThrough) anySt = true; else anySolid = true;
                 }
+                if (m.SolidForced) { anySolid = true; anySt = false; }
+                //A placement of nothing but see-through layers still costs a sphere and a box test
+                //per solid ray, and the other way round; these two flags drop it from the pass it
+                //cannot be seen in at all.
+                m.AnySeeThrough = anySt;
+                m.AnySolid = anySolid;
+            }
 
         var rec = new Stroke();
         float cs = AdtFile.ChunkSize;
@@ -554,8 +607,7 @@ public sealed partial class GlViewport
         float texStep = cs / 64f;
         var opt = new ShadowOpt { AlphaTest = ShadowAlphaTest, AlphaThreshold = alphaThreshold,
                                    SkipTransparent = ShadowSkipTransparent, Terrain = ShadowTerrainBlocks,
-                                   Jitter = baseJitter, SubSamples = subSamples, SubThreshold = subThreshold,
-                                   Blocks = texBlocks };
+                                   Jitter = baseJitter, SubSamples = subSamples, SubThreshold = subThreshold };
 
         //The ground each target's rays start on, once per tile rather than per chunk: the box test
         //that gathers a chunk's occluders has to know how high the ground runs, and a texel that sits
@@ -736,16 +788,24 @@ public sealed partial class GlViewport
                     if (!(opt.Terrain && TerrainBlocksRay(origin, sun, 32f)))
                     {
                         float dist = float.MaxValue;
-                        //PASS 1: WMO only, at the texel centre.
-                        shadowed = SunRayOccluded(opt, origin, sun, maxDist, localW, localM, true, false, out dist);
+                        //PASS 1: the layers that block light on their own, at the texel's middle:
+                        //walls, roofs, trunks, crates and any alpha-flagged layer whose picture has
+                        //no holes in it. One hit settles the texel, the way a single ray did before.
+                        shadowed = SunRayOccluded(opt, origin, sun, maxDist, localW, localM, 0, false, out dist);
                         if (!shadowed && subSamples > 1)
                         {
-                            //PASS 2: sub-texel samples with alpha-tested foliage.
+                            //PASS 2: the see-through layers only, on a subSamples x subSamples grid
+                            //of rays spread over the texel. The texel is shadowed once subThreshold
+                            //of those rays hit, so 8 of a 3x3 set lets one leaf hole through: that is
+                            //what makes a crown read like the client's own shadow rather than a solid
+                            //blob, and it is only ever asked of leaves, never of a small solid prop.
                             int totalHits = 0;
                             float nearest = float.MaxValue;
                             float cell = texStep / subSamples;
-                            for (int sy = 0; sy < subSamples; sy++)
-                            for (int sx = 0; sx < subSamples; sx++)
+                            //The walk stops as soon as the limit is met: the rays after it could only
+                            //agree, and tracing them would buy nothing.
+                            for (int sy = 0; sy < subSamples && totalHits < subThreshold; sy++)
+                            for (int sx = 0; sx < subSamples && totalHits < subThreshold; sx++)
                             {
                                 float px = gx + (sx + 0.5f - subSamples * 0.5f) * cell;
                                 float pz = gz + (sy + 0.5f - subSamples * 0.5f) * cell;
@@ -755,15 +815,15 @@ public sealed partial class GlViewport
                                 var dir = sun;
                                 if (baseJitter > 0f) dir = JitterBake(dir, (sy * subSamples) + sx, nearest, baseJitter);
                                 float hd;
-                                if (SunRayOccluded(opt, sub, dir, maxDist, localW, localM, false, true, out hd))
+                                if (SunRayOccluded(opt, sub, dir, maxDist, localW, localM, 1, true, out hd))
                                 {
                                     totalHits++;
                                     if (hd > 0f && hd < nearest) nearest = hd;
                                 }
                             }
-                            if (totalHits > subThreshold) shadowed = true;
+                            if (totalHits >= subThreshold) shadowed = true;
                         }
-                        else if (!shadowed) shadowed = SunRayOccluded(opt, origin, sun, maxDist, localW, localM, false, true, out dist);
+                        else if (!shadowed) shadowed = SunRayOccluded(opt, origin, sun, maxDist, localW, localM, 1, true, out dist);
                     }
 
                     byte val = shadowed ? (byte)255 : (byte)0;
@@ -869,12 +929,17 @@ public sealed partial class GlViewport
         public bool AlphaTest, SkipTransparent, Terrain;
         public int AlphaThreshold, SubSamples, SubThreshold;
         public float Jitter;
-        public Dictionary<string, bool> Blocks = new();
     }
 
     private sealed class ShadowOcc
     {
         public bool W;
+        //This placement is asked to block light from a single ray whatever its layers are, because
+        //its whole box is small enough that its shadow is a few texels wide.
+        public bool SolidForced;
+        //Whether this placement has anything at all for each of the two passes below: a placement of
+        //nothing but leaves still pays a sphere and a box test for the pass it cannot be seen in.
+        public bool AnySeeThrough, AnySolid;
         public Vector3 WC;
         public float WR, Scale;
         public Matrix4 Inv;
@@ -914,6 +979,10 @@ public sealed partial class GlViewport
     {
         public int Start, Count;
         public bool Alpha, Blocks;
+        //This layer lets light through: it is flagged alpha-test and its picture really has holes,
+        //so a ray is only sure it is blocked once several of the texel's rays hit it. A flagged
+        //layer drawn from an opaque picture is not see-through and blocks on its own.
+        public bool SeeThrough;
         public string Tex = "";
         public byte[]? Rgba;
         public int TW, TH;
@@ -1207,9 +1276,12 @@ public sealed partial class GlViewport
         return false;
     }
 
-    private static bool AlphaCoverage(byte[]? rgba, int w, int h, int threshold)
+    //How much of a texture is left opaque by the cutoff, in percent: under 3% is a layer that might
+    //as well not be there, 99 and up is a picture with no holes in it, so nothing about it can let
+    //light through whatever its flag says.
+    private static int AlphaCoveragePercent(byte[]? rgba, int w, int h, int threshold)
     {
-        if (rgba == null || w <= 0 || h <= 0) return true;
+        if (rgba == null || w <= 0 || h <= 0) return 100;
         int stepX = Math.Max(1, w / 16), stepY = Math.Max(1, h / 16);
         int samples = 0, solid = 0;
         for (int y = 0; y < h; y += stepY)
@@ -1220,22 +1292,35 @@ public sealed partial class GlViewport
                 samples++;
                 if (rgba[ai] >= threshold) solid++;
             }
-        if (samples == 0) return true;
-        return solid * 100 >= samples * 3;
+        if (samples == 0) return 100;
+        return (int)(solid * 100d / samples + 0.5d);
     }
 
+    //kind picks which half of the occluders this ray is asked about: 0 only the layers that block on
+    //their own (walls, solid M2 parts), 1 only the see-through layers (leaves, a slatted fence), and
+    //2 both, which is what a bake does when it has a single ray per texel to spend.
     private bool SunRayOccluded(ShadowOpt opt, Vector3 origin, Vector3 dir, float maxDist,
-                                 List<ShadowOcc> w, List<ShadowOcc> m, bool wmoOnly, bool alphaTest, out float dist)
+                                 List<ShadowOcc> w, List<ShadowOcc> m, int kind, bool alphaTest, out float dist)
     {
         dist = -1f;
-        //The alpha-test checkbox gates per-texel alpha sampling; with it off, alpha-tested
-        //geometry (leaves, fences) is treated as fully solid.
+        //The alpha-test checkbox gates per-texel alpha sampling; with it off, even a see-through
+        //layer is treated as fully solid wherever it is consulted.
         bool sample = alphaTest && opt.AlphaTest;
+        //Two loops rather than one over a list of lists: this runs for every ray of every texel, so
+        //an array of the two lists would be allocated as many times as it is called.
         foreach (var occ in w)
-            if (RayOccludes(opt, occ, origin, dir, maxDist, sample, out dist)) return true;
-        if (!wmoOnly)
-            foreach (var occ in m)
-                if (RayOccludes(opt, occ, origin, dir, maxDist, sample, out dist)) return true;
+        {
+            //The two flags say whether a placement has anything at all for the pass this ray belongs
+            //to, which keeps a whole crown of leaves out of the solid pass and a whole building out
+            //of the see-through one, for the price of a flag instead of a sphere and a box test.
+            if (kind == 0 ? !occ.AnySolid : kind == 1 ? !occ.AnySeeThrough : false) continue;
+            if (RayOccludes(opt, occ, origin, dir, maxDist, sample, kind, out dist)) return true;
+        }
+        foreach (var occ in m)
+        {
+            if (kind == 0 ? !occ.AnySolid : kind == 1 ? !occ.AnySeeThrough : false) continue;
+            if (RayOccludes(opt, occ, origin, dir, maxDist, sample, kind, out dist)) return true;
+        }
         return false;
     }
 
@@ -1329,10 +1414,15 @@ public sealed partial class GlViewport
     //anywhere near it, so the sphere alone leaves every ray of a bake in Ironforge to be moved into
     //the model's space and walked over the same building - and then the ray only meets the triangles
     //that sit in the cells it crosses, instead of every triangle of the model.
+    //kind keeps a ray to one half of an occluder: 0 asks only the layers that block on their own,
+    //1 only the see-through ones, 2 asks both. A placement whose SolidForced flag is set was told to
+    //behave as if all of it blocked on its own, since its shadow is too small for a ray count to
+    //mean anything.
     private static bool RayOccludes(ShadowOpt opt, ShadowOcc occ, Vector3 origin, Vector3 dir, float maxDist,
-                                     bool alphaTest, out float dist)
+                                     bool alphaTest, int kind, out float dist)
     {
         dist = -1f;
+        bool wantSolid = kind == 0, wantSoft = kind == 1;
         float wx = occ.WC.X - origin.X, wy = occ.WC.Y - origin.Y, wz = occ.WC.Z - origin.Z;
         float along = wx * dir.X + wy * dir.Y + wz * dir.Z;
         float tClosest = along < 0f ? 0f : along > maxDist ? maxDist : along;
@@ -1376,6 +1466,9 @@ public sealed partial class GlViewport
                 int tri = g.Wide[k], rg = g.RangeOf[tri];
                 if (rg < 0) continue;
                 var wr = occ.Ranges[rg];
+                bool st = !occ.SolidForced && wr.SeeThrough;
+                if (wantSolid && st) continue;
+                if (wantSoft && !st) continue;
                 if (opt.SkipTransparent && !wr.Blocks) continue;
                 if (TriOccludes(wr, occ, tri, lox, loy, loz, ldx, ldy, ldz, maxLocal, alphaTest, threshold, out hit))
                 { dist = hit * scale; return true; }
@@ -1424,6 +1517,9 @@ public sealed partial class GlViewport
                         int tri = g.Tri[k], rg = g.RangeOf[tri];
                         if (rg < 0) continue;
                         var wr = occ.Ranges[rg];
+                        bool st = !occ.SolidForced && wr.SeeThrough;
+                        if (wantSolid && st) continue;
+                        if (wantSoft && !st) continue;
                         if (opt.SkipTransparent && !wr.Blocks) continue;
                         if (TriOccludes(wr, occ, tri, lox, loy, loz, ldx, ldy, ldz, maxLocal, alphaTest, threshold, out hit))
                         { dist = hit * scale; return true; }
@@ -1443,6 +1539,9 @@ public sealed partial class GlViewport
         //no grid: the triangles of every range, in the order they are stored
         foreach (var rg in occ.Ranges)
         {
+            bool st = !occ.SolidForced && rg.SeeThrough;
+            if (wantSolid && st) continue;
+            if (wantSoft && !st) continue;
             if (opt.SkipTransparent && !rg.Blocks) continue;
             int last = Math.Min(rg.Start + rg.Count, idx.Length);
             for (int tri = Math.Max(0, rg.Start) / 3, lastTri = last / 3; tri < lastTri; tri++)

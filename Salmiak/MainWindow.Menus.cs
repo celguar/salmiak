@@ -40,14 +40,18 @@ public partial class MainWindow
         var maxDist = MakeSlider("Max shadow length", 20, 600, 250, " yd");
         var alphaThresh = MakeSlider("Alpha threshold", 0, 255, 200, "");
         var samples = MakeSlider("Softness samples", 1, 8, 3, "x");
-        var hitThresh = MakeSlider("Hit threshold", 1, 48, 1, "");
+        var hitThresh = MakeSlider("Hit limit", 1, 64, 8, "");
         var jitter = MakeSlider("Ray jitter", 0, 40, 1, " ‰");
+        var solidUnder = MakeSlider("Solid under", 0, 12, 0, " yd");
 
         var doodads = MakeCheck("Doodad shadows (M2 triangles)", true);
         var wmos = MakeCheck("WMO shadows (building triangles)", true);
         var alphaTest = MakeCheck("Alpha-test foliage (leaves let light through)", true);
         var skipTransparent = MakeCheck("Skip mostly transparent texture layers", false);
         var soft = MakeCheck("Soft shadows (sub-texel rays)", false);
+        //Says which layers the ray count is asked of: on sends only the layers whose picture really
+        //has holes through it, so a trunk or a crate keeps a solid one-ray shadow.
+        var seeThroughOnly = MakeCheck("Soften only see-through layers (by texture)", true);
         var jitterOn = MakeCheck("Jitter rays from the occluder distance", false);
         var keepOld = MakeCheck("Keep existing shadows (grow the ones already in the ADT)", false);
         var terrainBlocks = MakeCheck("Terrain slopes block the sun", false);
@@ -63,7 +67,7 @@ public partial class MainWindow
 
         panel.Children.Add(new System.Windows.Controls.TextBlock
         {
-            Text = "Rays are traced against real WMO and M2 triangles, so shadows match the models you see. Pick chunks with Ctrl+I to bake only part of a tile - the selection survives, so Ctrl+Z and retune the sun and bake again. Touch up with the shadow brush (Ctrl+M) after.",
+            Text = "Rays are traced against real WMO and M2 triangles, so shadows match the models you see. Pick chunks with Ctrl+I to bake only part of a tile - the selection survives, so Ctrl+Z and retune the sun and bake again. Touch up with the shadow brush (Ctrl+M) after. Softness N casts N x N rays across a texel and Hit limit L shadows it once L of those hit, so 3x with 8 means 8 of 9 and lets a single leaf hole through. That count is only asked of layers whose picture really has holes; walls, trunks, crates and any alpha-flagged layer drawn from an opaque picture block from one ray, which is what keeps a small prop's shadow dense. Solid under N yd makes a whole model that small block from one ray whatever its textures are.",
             Foreground = System.Windows.Media.Brushes.LightGray, FontSize = 11, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 10, 0, 0),
         });
 
@@ -88,11 +92,13 @@ public partial class MainWindow
         _viewport.ShadowHighResSamples = (int)samples.Value;
         _viewport.ShadowHighResThreshold = (int)hitThresh.Value;
         _viewport.ShadowJitterValue = (float)jitter.Value / 100f;
+        _viewport.ShadowSolidUnder = (float)solidUnder.Value;
         _viewport.ShadowDoodads = doodads.IsChecked == true;
         _viewport.ShadowWmos = wmos.IsChecked == true;
         _viewport.ShadowAlphaTest = alphaTest.IsChecked == true;
         _viewport.ShadowSkipTransparent = skipTransparent.IsChecked == true;
         _viewport.ShadowHighRes = soft.IsChecked == true;
+        _viewport.ShadowSoftSeeThroughOnly = seeThroughOnly.IsChecked == true;
         _viewport.ShadowJitter = jitterOn.IsChecked == true;
         _viewport.ShadowKeepOld = keepOld.IsChecked == true;
         _viewport.ShadowTerrainBlocks = terrainBlocks.IsChecked == true;
