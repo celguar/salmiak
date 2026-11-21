@@ -66,8 +66,12 @@ public sealed partial class GlViewport
 
     //Shadow bake settings: ray-traced shadows from WMO/M2 triangles (ported from WoWViewer's baker).
     [System.ComponentModel.DesignerSerializationVisibility(System.ComponentModel.DesignerSerializationVisibility.Hidden)]
-    //Defaults match WoW Viewer's (30° height, 34° rotation), which is what reproduces Blizzard's
-    //own baked shadows; see the sun vector build in BakeShadows for the axis mapping.
+    //The sun angles the bake traces along. WoW Viewer's own defaults are 30 / 34, and its vector is
+    //(cos H sin R, sin H, cos H cos R) in the client's (X, Y, height) space, which puts "Sun Height
+    //30°" on a horizontal axis - a sun about 46° above the ground. The pair below is the nearest
+    //whole degrees to the sun the stock 1.12.1 MCSH payloads were baked at: 29 / 33 reads back as
+    //45.5° of bearing and 47.2° of height, and it is what the user's own eyes called the closest
+    //match. See the sun vector build in BakeShadows for how these two angles become a GL-space ray.
     public float ShadowSunHeight { get; set; } = 29f;
 
     [System.ComponentModel.DesignerSerializationVisibility(System.ComponentModel.DesignerSerializationVisibility.Hidden)]
@@ -461,7 +465,7 @@ public sealed partial class GlViewport
     //The name of this walk build, printed in its lines: a whole-map walk changes behaviour across
     //builds, and a session that was left running from an older one shows the older walk, so the
     //stamp is what tells a stale build from a walk that genuinely found nothing.
-    private const string WalkStamp = "walk v12";
+    private const string WalkStamp = "walk v13";
     //Tiles the walk could not trace at all, split the two ways it happens: the WDT promised a cell
     //the archives do not hold, versus a tile that was read but gave no chunks to bake. Only the
     //first explains a walk that finishes in seconds on a real map.
@@ -551,8 +555,19 @@ public sealed partial class GlViewport
             bestX = tiles[best].X;
             bestY = tiles[best].Y;
         }
+        //A walk owns its packed bits from an empty slate. A second sun variant baked over the same
+        //map would otherwise inherit the tiles of the first variant that this walk happens not to
+        //change a chunk in, and the next export would ship a set of ADTs whose shadows belong to
+        //two different hours at once. Nothing here is lost on a first bake - the dictionary is
+        //empty when a map is opened - and the earlier set is still on disk if it was exported
+        //before this walk replaced it, which is what a run of variants has to do anyway.
+        if (_mapShadows.Count > 0)
+        {
+            Notify?.Invoke($"Whole-map bake: the {_mapShadows.Count} tile(s) of packed shadow bits the previous whole-map bake left in memory are dropped now, before this one starts. Export or discard them first if they were wanted; only the tiles this walk lands will be in the next export.");
+            _mapShadows.Clear();
+        }
         _wholeTotal = _wholeQueue.Count * AdtFile.ChunksPerSide * AdtFile.ChunksPerSide;
-        Diag($"start ({WalkStamp}) map {_mapName} tiles {tiles.Count} slots {_wholeTotal} cache {_tileCache.Count} camera {cx}_{cy} maxdist {ShadowMaxDistance}");
+        Diag($"start ({WalkStamp}) map {_mapName} tiles {tiles.Count} slots {_wholeTotal} cache {_tileCache.Count} camera {cx}_{cy} maxdist {ShadowMaxDistance} sun {ShadowSunHeight}°/{ShadowSunRotation}°");
         return true;
     }
 
@@ -883,7 +898,7 @@ public sealed partial class GlViewport
         if (!_bakeCancelled && _wholeTotal > 0 && _wholeDone >= _wholeTotal)
         {
             ShadowBakeProgress?.Invoke(_wholeTotal, _wholeTotal);
-            Diag($"landed ({WalkStamp}) tiles {tiles} · missing {_wholeTilesMissing} · empty {_wholeTilesEmpty} · no-models tiles {_wholeNoModelsTiles} · quiet tiles {_wholeQuietTiles} · chunks changed {_wholeBakedChunks} · tiles changed {_wholeBakedTiles} · texels {_wholeGrounded + _wholeNoGround} · ground {_wholeGrounded} · none {_wholeNoGround} · dark {_wholeShadowed} · WMO {_wholeWmoSeen} · M2 {_wholeM2Seen} · last fail {_wholeLastFail} · {String.Join(" || ", _wholeQuietList)} · {WholePace()}");
+            Diag($"landed ({WalkStamp}) tiles {tiles} · missing {_wholeTilesMissing} · empty {_wholeTilesEmpty} · no-models tiles {_wholeNoModelsTiles} · quiet tiles {_wholeQuietTiles} · chunks changed {_wholeBakedChunks} · tiles changed {_wholeBakedTiles} · texels {_wholeGrounded + _wholeNoGround} · ground {_wholeGrounded} · none {_wholeNoGround} · dark {_wholeShadowed} · WMO {_wholeWmoSeen} · M2 {_wholeM2Seen} · last fail {_wholeLastFail} · sun {ShadowSunHeight}°/{ShadowSunRotation}° · {String.Join(" || ", _wholeQuietList)} · {WholePace()}");
             Notify?.Invoke($"Whole-map bake landed: {_wholeBakedChunks} chunk(s) changed over {_wholeBakedTiles} of {tiles} tile(s) of {_mapName}. " +
                            $"{_wholeGrounded + _wholeNoGround} texels looked at, {_wholeGrounded} with ground, {_wholeShadowed} dark; " +
                            $"{_wholeWmoSeen} WMO + {_wholeM2Seen} M2 placements gathered across the walk; " +
@@ -893,7 +908,7 @@ public sealed partial class GlViewport
         }
         else
         {
-            Diag($"stopped ({WalkStamp}) tiles {tiles} · walked {_wholeDone}/{_wholeTotal} · missing {_wholeTilesMissing} · empty {_wholeTilesEmpty} · no-models tiles {_wholeNoModelsTiles} · quiet tiles {_wholeQuietTiles} · chunks changed {_wholeBakedChunks} · texels {_wholeGrounded + _wholeNoGround} · ground {_wholeGrounded} · none {_wholeNoGround} · dark {_wholeShadowed} · WMO {_wholeWmoSeen} · M2 {_wholeM2Seen} · last fail {_wholeLastFail} · {String.Join(" || ", _wholeQuietList)} · {WholePace()}");
+            Diag($"stopped ({WalkStamp}) tiles {tiles} · walked {_wholeDone}/{_wholeTotal} · missing {_wholeTilesMissing} · empty {_wholeTilesEmpty} · no-models tiles {_wholeNoModelsTiles} · quiet tiles {_wholeQuietTiles} · chunks changed {_wholeBakedChunks} · texels {_wholeGrounded + _wholeNoGround} · ground {_wholeGrounded} · none {_wholeNoGround} · dark {_wholeShadowed} · WMO {_wholeWmoSeen} · M2 {_wholeM2Seen} · last fail {_wholeLastFail} · sun {ShadowSunHeight}°/{ShadowSunRotation}° · {String.Join(" || ", _wholeQuietList)} · {WholePace()}");
             Notify?.Invoke($"Whole-map bake stopped: {_wholeDone} of {_wholeTotal} chunks of {tiles} tile(s) of {_mapName} are kept, the tiles past there were left alone. " +
                            $"Across the walk: {_wholeGrounded} texels had ground, {_wholeNoGround} had none, {_wholeShadowed} settled dark, " +
                            $"{_wholeWmoSeen} WMO + {_wholeM2Seen} M2 placements gathered; {_wholeTilesMissing} tile(s) the WDT promised were not in the archives and {_wholeTilesEmpty} gave no chunks. " +

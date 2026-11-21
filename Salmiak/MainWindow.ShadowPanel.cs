@@ -41,6 +41,27 @@ public partial class MainWindow
     private static readonly System.Windows.Media.Brush ShadowMuted =
         new System.Windows.Media.SolidColorBrush(System.Windows.Media.Color.FromRgb(0x59, 0x59, 0x60));
 
+    //The sun presets: each is the (height, rotation) pair this bake must be given to put its rays
+    //along the direction the 1.12.1 client's own day-night tracks have its light coming from. The
+    //client's lighting sun is (cos a sin p, sin a sin p, cos p) at 0x6d3b36 to 0x6d3b4f, the
+    //direction light TRAVELS, with a the azimuth track 0xce8d90 (225° at all four keys, so the
+    //bearing never changes over a day) and p the polar track 0xce8db0 (127° at 00:00 and 12:00,
+    //110° at 06:00 and 18:00). Negating it puts the sun itself toward azimuth 45° and p - 90 above
+    //the horizon. This bake traces along (cos H sin R, sin H, cos H cos R) in the same (X, Y,
+    //height) space - the pair at GlViewport.TerrainBrush.cs:954 read back through the same axes -
+    //so azimuth A and elevation e need H = asin(cos e sin A) and R = atan2(cos e cos A, sin e).
+    //The integers below are the nearest pair to each, chosen by re-solving the angles they give
+    //rather than by rounding the two numbers: 42 / 63 lands on 45.30° and 19.72°, 34 / 43 on
+    //44.68° and 37.32°, 24 / 26 on 45.45° and 55.19°, all within about two thirds of a degree of
+    //the track value they are named after.
+    //Morning and Evening are the same pair because the client's own tracks say they are: its
+    //polar is symmetric about 12:00 and 00:00, so 06:00 and 18:00 hold the light at the same
+    //height, and its azimuth is one constant. There is exactly one low-sun shape in vanilla.
+    //Night is not on the sun tracks at all - the stock MCSH is one static texture the client
+    //samples whatever hour it is - so it uses the white moon instead, azimuth 0xce8d0c at 45°
+    //and polar 0xce8d24 at 35°, which is the same bearing as the sun and a higher light.
+    private readonly List<(System.Windows.Controls.CheckBox Cb, string Label, double Height, double Rotation)> _shPresets = new();
+
     //The options only the soft pass reads: softness, the hit limit, which layers are softened and
     //the size floor that sends a whole small model to the solid pass.
     private static bool ShSoftOnly(int k) => k == 4 || k == 5 || k == 7 || k == 8;
@@ -140,6 +161,32 @@ public partial class MainWindow
             return cb;
         }
 
+        //A sun preset is a radio, not a stored option: clicking it writes its angles straight into
+        //the two sliders the bake reads, so the next bake is exactly that hour, and nothing about
+        //the preset itself is remembered anywhere. Its tick is painted from the sliders instead of
+        //owning state, which is why two of them can be lit at once when two hours ask for the same
+        //pair of degrees, and why dragging a slider to a free angle puts every preset back out.
+        System.Windows.Controls.CheckBox MakePreset(string label, double h, double r, string tip)
+        {
+            var cb = new System.Windows.Controls.CheckBox
+            {
+                Content = label, Foreground = System.Windows.Media.Brushes.White,
+                IsChecked = AtPreset(h, r), Margin = new Thickness(0, 3, 0, 0), ToolTip = tip,
+            };
+            cb.Click += (_, _) =>
+            {
+                if (_viewport == null) return;
+                _viewport.ShadowSunHeight = (float)h;
+                _viewport.ShadowSunRotation = (float)r;
+                //Repaints the two slider thumbs and heads, so the degrees the preset stands for are
+                //the degrees the sidebar shows the bake will use.
+                RefreshShadowOptions();
+            };
+            col.Children.Add(cb);
+            _shPresets.Add((cb, label, h, r));
+            return cb;
+        }
+
         Section("Mode");
         _shadowBrushRow = MakeRadio("Brush - paint shadows", true);
         _shadowRayRow = MakeRadio("Raycast - bake chunks", false);
@@ -157,6 +204,21 @@ public partial class MainWindow
         MakeCheck("Skip transparent", 5);
         MakeCheck("Slopes block sun", 6);
         MakeCheck("Keep existing shadows", 4);
+
+        //The hour the shadows are cast for, as far as the bake is concerned: the sun's two angles
+        //are what decide where a shadow falls and how long it runs, so a preset is a shortcut to
+        //the two sliders below it and nothing else. Ticking one writes its degrees into them.
+        Section("Sun preset");
+        MakePreset("Blizzlike - stock shadows", 29, 33,
+            "29 / 33, which is the sun the shadows the stock 1.12.1 .adts already carry were cast by: about 45.5° of bearing and 47.2° of height. Not a runtime number - the stock MCSH is baked offline - but it is what the client's maps already look like, and it is the closest pair of whole degrees to it. Shortest shadows of the set.");
+        MakePreset("Morning 06:00", 42, 63,
+            "42 / 63: the client's own lighting sun at 06:00, azimuth track 0xce8d90 at 225° of travel and polar track 0xce8db0 at 110°, so the light comes from a bearing of 45° at only 20° above the horizon. Longest shadows of the set.");
+        MakePreset("Noon 12:00", 34, 43,
+            "34 / 43: the same tracks at 12:00, where the polar reaches its 127° key, so the light is at 37° above the horizon on the same 45° bearing. The bearing never changes over a day, so only the length of the shadows moves.");
+        MakePreset("Evening 18:00", 42, 63,
+            "42 / 63, identical to Morning: 18:00 sits on the same 110° polar key as 06:00 and the azimuth is one constant all day, so the 1.12.1 client has exactly one low-sun shape. Two ticks lit at once means the sliders are at that pair. Morning is the hour to ship for a long-shadow variant, and reusing it for evening is free.");
+        MakePreset("Night - moon 00:00", 24, 26,
+            "24 / 26: the white moon at 00:00 instead of the sun - azimuth track 0xce8d0c at 45°, polar track 0xce8d24 at 35° - so a light at 55° above the horizon on the same 45° bearing as everything else. The sun tracks say nothing for night, and the stock client ships one static shadow map for all hours, so this is the honest night: nearly the blizzlike shape, slightly higher. Do not use the low-sun pair here.");
 
         Section("Sun & rays");
         Make("Sun height", 0, -80, 80);
@@ -234,7 +296,7 @@ public partial class MainWindow
 
         _shadowHint = new System.Windows.Controls.TextBlock
         {
-            Text = "Chunks: click / Shift+drag, C = reset, Shift+C = whole tile. No chunks picked = every edited tile. Dim controls are read only while Soft shadows is on.",
+            Text = "Chunks: click / Shift+drag, C = reset, Shift+C = whole tile. No chunks picked = every edited tile. A checked sun preset writes its degrees into the two sliders; the sliders stay free to drag. Dim controls are read only while Soft shadows is on.",
             Foreground = System.Windows.Media.Brushes.Gray, FontSize = 10, TextWrapping = TextWrapping.Wrap,
             Margin = new Thickness(0, 6, 0, 0),
         };
@@ -335,6 +397,31 @@ public partial class MainWindow
         }
     }
 
+    //The hour the two sun sliders currently stand for, or "" when they sit at an angle no preset
+    //offers. A bake says this in its opening message, which is the only place a long whole-map
+    //walk's numbers can later be attributed to one variant rather than another once both are
+    //exported under different names.
+    private string PresetName()
+    {
+        for (int i = 0; i < _shPresets.Count; i++)
+        {
+            var p = _shPresets[i];
+            if (AtPreset(p.Height, p.Rotation)) return p.Label;
+        }
+        return "";
+    }
+
+    //True when the two sun sliders currently sit at this preset's pair of whole degrees, which is
+    //what the tick is painted from rather than from state of its own: a preset is a shortcut to
+    //the sliders, not a mode the bake keeps, so the row of ticks can never claim an hour the next
+    //bake would not cast for. Whole degrees is the resolution the readout prints.
+    private bool AtPreset(double height, double rotation)
+    {
+        if (_viewport == null) return false;
+        return (int)Math.Round(_viewport.ShadowSunHeight) == (int)height &&
+               (int)Math.Round(_viewport.ShadowSunRotation) == (int)rotation;
+    }
+
     //Paints the current viewport settings onto the sidebar controls.
     private void RefreshShadowOptions()
     {
@@ -358,6 +445,14 @@ public partial class MainWindow
             cb.IsChecked = ShcGet(k);
             var muted = ShSoftOnlyCheck(k) && !soft;
             cb.Foreground = muted ? ShadowMuted : System.Windows.Media.Brushes.White;
+        }
+        //The ticks follow the sliders rather than lead them: exactly the presets whose degrees the
+        //sliders now hold are lit, so a free angle the user dragged to leaves every hour out, and
+        //the one pair two hours share lights both of them, as their tooltips say it should.
+        for (int i = 0; i < _shPresets.Count; i++)
+        {
+            var p = _shPresets[i];
+            p.Cb.IsChecked = AtPreset(p.Height, p.Rotation);
         }
         if (_shadowBrushRow != null) _shadowBrushRow.IsChecked = _viewport.ShadowMode && !_viewport.BakeChunksMode;
         if (_shadowRayRow != null) _shadowRayRow.IsChecked = _viewport.BakeChunksMode;
@@ -415,8 +510,14 @@ public partial class MainWindow
         //No blocking call here: the viewport render loop walks the bake a few chunks per frame, so
         //the window stays alive and the bar under the button fills up while the rays run.
         if (!_viewport.StartShadowBake(scope)) return;
-        Say(selected ? $"Ray-baking {chunks} chunk(s) - watch the bar under the button."
-            : "Ray-baking the edited tiles - watch the bar under the button.");
+        //The hour the rays are cast for is named in the line the bake starts on, so a run of
+        //morning, noon and evening variants stays attributable once both have been exported.
+        var hour = PresetName();
+        var sh = (int)Math.Round(_viewport.ShadowSunHeight);
+        var rot = (int)Math.Round(_viewport.ShadowSunRotation);
+        var at = hour.Length > 0 ? $" at sun {sh}° / {rot}° = {hour}" : $" at sun {sh}° / {rot}°";
+        Say(selected ? $"Ray-baking {chunks} chunk(s){at} - watch the bar under the button."
+            : $"Ray-baking the edited tiles{at} - watch the bar under the button.");
         if (_shadowHint != null) _shadowHint.Text = "Baking, one chunk per slice - Ctrl+Z undoes when the bar is full.";
         //The chunk list is deliberately kept so the sun can be retuned and the same chunks rebaked.
     }
@@ -429,7 +530,13 @@ public partial class MainWindow
         if (_viewport.MapName == null) { Say("Bake shadows: open a terrain map first."); return; }
         ResetShadowBar();
         if (!_viewport.StartShadowBake(GlViewport.BakeScope.WholeMap)) return;
-        Say("Whole-map bake started - this is every tile the map promises, so the bar counts chunks across the map. Cancel Bake stops it and keeps what landed.");
+        //Which variant this walk is, said while it is still on screen: several full-map bakes at
+        //different sun angles are only separable afterwards if the walk names the angles it ran at.
+        var hour = PresetName();
+        var sh = (int)Math.Round(_viewport.ShadowSunHeight);
+        var rot = (int)Math.Round(_viewport.ShadowSunRotation);
+        var at = hour.Length > 0 ? $" at sun {sh}° / {rot}° = {hour}" : $" at sun {sh}° / {rot}°";
+        Say($"Whole-map bake started{at} - this is every tile the map promises, so the bar counts chunks across the map. Cancel Bake stops it and keeps what landed. Export before starting the next variant: a new whole-map walk replaces the previous one's bits.");
         if (_shadowHint != null) _shadowHint.Text = "Whole map, tile by tile - the Cancel button stops the walk and keeps the tiles that finished.";
     }
 
