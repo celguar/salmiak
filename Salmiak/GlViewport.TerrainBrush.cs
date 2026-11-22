@@ -71,7 +71,11 @@ public sealed partial class GlViewport
     //30°" on a horizontal axis - a sun about 46° above the ground. The pair below is the nearest
     //whole degrees to the sun the stock 1.12.1 MCSH payloads were baked at: 29 / 33 reads back as
     //45.5° of bearing and 47.2° of height, and it is what the user's own eyes called the closest
-    //match. See the sun vector build in BakeShadows for how these two angles become a GL-space ray.
+    //match. On this compass 45° of bearing is the north-west quarter - the client's azimuth runs
+    //clockwise from +X to +Y, with 0° at west, 90° at north, 180° at east, 270° at south, so +X
+    //itself is west - so the default sun sits over the north-west and its shadows run to the south-
+    //east, the way the stock 1.12.1 maps already draw them. See the sun vector build in PrepareShadowBake
+    //for how these two angles become a GL-space ray.
     public float ShadowSunHeight { get; set; } = 29f;
 
     [System.ComponentModel.DesignerSerializationVisibility(System.ComponentModel.DesignerSerializationVisibility.Hidden)]

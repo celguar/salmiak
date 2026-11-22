@@ -54,6 +54,13 @@ public partial class MainWindow
     //rather than by rounding the two numbers: 42 / 63 lands on 45.30° and 19.72°, 34 / 43 on
     //44.68° and 37.32°, 24 / 26 on 45.45° and 55.19°, all within about two thirds of a degree of
     //the track value they are named after.
+    //Which way that is, in words, because the compass here is not the one a map reader expects:
+    //on a north-up map the client's azimuth runs CLOCKWISE from +X to +Y, so 0° is west, 90° north,
+    //180° east, 270° south, and +X itself is WEST. Azimuth 45° is therefore the north-west quarter,
+    //the client's 225° of travel is toward the south-east, and every preset below puts the sun over
+    //the north-west and runs shadows to the south-east. That is the direction the stock 1.12.1 MCSH
+    //payloads were baked at, which is how the 29 / 33 default was recognised by eye against the
+    //client's own maps - the pairs are NOT mirrored against it, only the words around them are.
     //Morning and Evening are the same pair because the client's own tracks say they are: its
     //polar is symmetric about 12:00 and 00:00, so 06:00 and 18:00 hold the light at the same
     //height, and its azimuth is one constant. There is exactly one low-sun shape in vanilla.
@@ -210,15 +217,15 @@ public partial class MainWindow
         //the two sliders below it and nothing else. Ticking one writes its degrees into them.
         Section("Sun preset");
         MakePreset("Blizzlike - stock shadows", 29, 33,
-            "29 / 33, which is the sun the shadows the stock 1.12.1 .adts already carry were cast by: about 45.5° of bearing and 47.2° of height. Not a runtime number - the stock MCSH is baked offline - but it is what the client's maps already look like, and it is the closest pair of whole degrees to it. Shortest shadows of the set.");
+            "29 / 33, which is the sun the shadows the stock 1.12.1 .adts already carry were cast by: about 45.5° of bearing and 47.2° of height, and on this compass 45° is the north-west quarter, so the sun is over the north-west and the stock shadows run to the south-east. Not a runtime number - the stock MCSH is baked offline - but it is what the client's maps already look like, and it is the closest pair of whole degrees to it. Shortest shadows of the set.");
         MakePreset("Morning 06:00", 42, 63,
-            "42 / 63: the client's own lighting sun at 06:00, azimuth track 0xce8d90 at 225° of travel and polar track 0xce8db0 at 110°, so the light comes from a bearing of 45° at only 20° above the horizon. Longest shadows of the set.");
+            "42 / 63: the client's own lighting sun at 06:00, azimuth track 0xce8d90 at 225° of travel and polar track 0xce8db0 at 110°, so the light travels to the south-east and comes from a bearing of 45° - the north-west - at only 20° above the horizon. Longest shadows of the set, running to the south-east.");
         MakePreset("Noon 12:00", 34, 43,
-            "34 / 43: the same tracks at 12:00, where the polar reaches its 127° key, so the light is at 37° above the horizon on the same 45° bearing. The bearing never changes over a day, so only the length of the shadows moves.");
+            "34 / 43: the same tracks at 12:00, where the polar reaches its 127° key, so the light is at 37° above the horizon on the same 45° bearing - still over the north-west, shadows still to the south-east. The bearing never changes over a day, so only the length of the shadows moves.");
         MakePreset("Evening 18:00", 42, 63,
-            "42 / 63, identical to Morning: 18:00 sits on the same 110° polar key as 06:00 and the azimuth is one constant all day, so the 1.12.1 client has exactly one low-sun shape. Two ticks lit at once means the sliders are at that pair. Morning is the hour to ship for a long-shadow variant, and reusing it for evening is free.");
+            "42 / 63, identical to Morning: 18:00 sits on the same 110° polar key as 06:00 and the azimuth is one constant all day, so the 1.12.1 client has exactly one low-sun shape - sun over the north-west, shadows running to the south-east - at 20° above the ground. Two ticks lit at once means the sliders are at that pair. Morning is the hour to ship for a long-shadow variant, and reusing it for evening is free.");
         MakePreset("Night - moon 00:00", 24, 26,
-            "24 / 26: the white moon at 00:00 instead of the sun - azimuth track 0xce8d0c at 45°, polar track 0xce8d24 at 35° - so a light at 55° above the horizon on the same 45° bearing as everything else. The sun tracks say nothing for night, and the stock client ships one static shadow map for all hours, so this is the honest night: nearly the blizzlike shape, slightly higher. Do not use the low-sun pair here.");
+            "24 / 26: the white moon at 00:00 instead of the sun - azimuth track 0xce8d0c at 45°, polar track 0xce8d24 at 35° - so a light at 55° above the horizon on the same 45° bearing as everything else, which is over the north-west with shadows to the south-east. The sun tracks say nothing for night, and the stock client ships one static shadow map for all hours, so this is the honest night: nearly the blizzlike shape, slightly higher. Do not use the low-sun pair here.");
 
         Section("Sun & rays");
         Make("Sun height", 0, -80, 80);
