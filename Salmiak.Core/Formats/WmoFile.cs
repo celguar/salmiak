@@ -62,6 +62,13 @@ public static class WmoFile
             uint size = r.ReadUInt32();
             long start = stream.Position;
 
+            // Ports of old WMOs can end with a chunk whose recorded size runs past the end
+            // of the file, or with trailing bytes that carry no header at all. Trust only
+            // the payload that is really there: seeking past EOF used to abort the whole
+            // file, which made the model render nowhere and bake no shadows.
+            if (size > stream.Length - start)
+                size = (uint)Math.Max(0L, stream.Length - start);
+
             switch (magic)
             {
                 case "MOHD":
@@ -149,15 +156,27 @@ public static class WmoFile
             string magic = ReadMagic(r);
             uint size = r.ReadUInt32();
             long start = stream.Position;
+            if (size > stream.Length - start)
+                size = (uint)Math.Max(0L, stream.Length - start);
 
             if (magic == "MOGP")
             {
+                // Some writers record the MOGP size as just the group header, leaving the
+                // subchunk payloads outside that recorded end (several ported WotLK WMOs
+                // do). When the recorded end would cut the subchunks off, read to the end
+                // of the file: a too-small bound empties every group of the model.
+                long groupEnd = start + (long)size;
+                if (groupEnd < stream.Length - 8)
+                    groupEnd = stream.Length;
+
                 stream.Position = start + 68;
-                while (stream.Position < start + size - 8)
+                while (stream.Position < groupEnd - 8)
                 {
                     string sm = ReadMagic(r);
                     uint ss = r.ReadUInt32();
                     long sstart = stream.Position;
+                    if (ss > stream.Length - sstart)
+                        ss = (uint)Math.Max(0L, stream.Length - sstart);
                     switch (sm)
                     {
                         case "MOVT":
