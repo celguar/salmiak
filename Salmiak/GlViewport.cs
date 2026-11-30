@@ -292,7 +292,7 @@ public sealed partial class GlViewport : GLWpfControl, IDisposable
         _wmos = new WmoRenderer(mpq) { DoodadSink = _doodads, RenderDistance = _wmoDist };
     }
 
-    private float _doodadDist = 450f, _wmoDist = 900f;
+    private float _doodadDist = 1350f, _wmoDist = 900f;
 
     [System.ComponentModel.DesignerSerializationVisibility(System.ComponentModel.DesignerSerializationVisibility.Hidden)]
     public float DoodadRenderDistance

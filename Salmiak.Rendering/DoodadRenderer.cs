@@ -178,7 +178,14 @@ public sealed class DoodadRenderer : IDisposable
     private System.Threading.Thread? _worker;
     private volatile bool _workerStop;
 
-    private struct Instance { public GpuModel Model; public Matrix4 Transform; public AdtFile? Adt; public int Index; public string? Path; }
+    private struct Instance
+    {
+        public GpuModel Model; public Matrix4 Transform; public AdtFile? Adt; public int Index; public string? Path;
+        // Culling data, recomputed only when the transform is set rather than per frame: world
+        // center, world-space radius (model radius times largest scale axis), and noggit-cinder's
+        // size category. These were rebuilt with a transform and three square roots every frame.
+        public Vector3 WorldCenter; public float Radius; public float Scale; public float SizeCat;
+    }
     private readonly List<Instance> _instances = new();
     private readonly Dictionary<(AdtFile, int), int> _instanceIndex = new();
 
@@ -187,8 +194,20 @@ public sealed class DoodadRenderer : IDisposable
         if (!_instanceIndex.TryGetValue((adt, index), out int k) || k >= _instances.Count) return false;
         var inst = _instances[k];
         inst.Transform = transform;
+        RefreshCullCache(ref inst);
         _instances[k] = inst;
         return true;
+    }
+
+    private static void RefreshCullCache(ref Instance inst)
+    {
+        var t = inst.Transform;
+        float scale = MathF.Max(t.Row0.Xyz.Length,
+                      MathF.Max(t.Row1.Xyz.Length, t.Row2.Xyz.Length));
+        inst.Scale = scale;
+        inst.Radius = inst.Model.Radius * scale;
+        inst.WorldCenter = Vector3.TransformPosition(inst.Model.Center, t);
+        inst.SizeCat = inst.Radius * 2f; // world-space diameter
     }
 
     public readonly record struct DoodadHit(AdtFile? Adt, int Index, string? ExternalPath, float ExternalScale);
@@ -204,7 +223,10 @@ public sealed class DoodadRenderer : IDisposable
 
     public bool Highlight { get; set; }
 
-    public float RenderDistance { get; set; } = 450f;
+    // How far doodads are drawn, in world units. noggit-cinder renders models out to the fog end;
+    // Salmiak's fog ends at SceneEnv.FogEnd = 1350, so match that. Old value was 450, which popped
+    // doodads in before the fog started. Small models are still culled sooner (see CullInstance).
+    public float RenderDistance { get; set; } = 1350f;
 
     //How much of the model work this view still has waiting: queued on the loader thread plus the
     //built models on their way back to the frame, which is what a loading screen counts.
@@ -251,8 +273,10 @@ public sealed class DoodadRenderer : IDisposable
             if (string.IsNullOrEmpty(d.ModelPath)) continue;
             var model = GetModel(d.ModelPath);
             if (model == null) continue;
+            var inst = new Instance { Model = model, Transform = BuildTransform(d), Adt = adt, Index = i };
+            RefreshCullCache(ref inst);
             _instanceIndex[(adt, i)] = _instances.Count;
-            _instances.Add(new Instance { Model = model, Transform = BuildTransform(d), Adt = adt, Index = i });
+            _instances.Add(inst);
         }
     }
 
@@ -261,7 +285,9 @@ public sealed class DoodadRenderer : IDisposable
         if (string.IsNullOrEmpty(modelPath)) return;
         var model = GetModel(modelPath);
         if (model == null) return;
-        _externalInstances.Add(new Instance { Model = model, Transform = transform, Path = modelPath });
+        var inst = new Instance { Model = model, Transform = transform, Path = modelPath };
+        RefreshCullCache(ref inst);
+        _externalInstances.Add(inst);
     }
 
     private List<(string Path, NpcLook? Look, Matrix4 Transform)> _npcDefs = new();
@@ -716,10 +742,11 @@ public sealed class DoodadRenderer : IDisposable
         GL.Uniform1(_uAlpha, 1f);
         GL.ActiveTexture(TextureUnit.Texture0);
 
-        float maxDist2 = RenderDistance * RenderDistance;
+        float maxDist = RenderDistance;
+        float maxDist2 = maxDist * maxDist;
         int baseHl = Highlight ? 1 : 0;
-        DrawList(_instances, vp, frustum, camPos, maxDist2, baseHl, selectable: true);
-        DrawList(_externalInstances, vp, frustum, camPos, maxDist2, baseHl, selectable: false);
+        DrawList(_instances, vp, frustum, camPos, maxDist, baseHl, selectable: true);
+        DrawList(_externalInstances, vp, frustum, camPos, maxDist, baseHl, selectable: false);
         DrawNpcList(vp, frustum, camPos, maxDist2);
         GL.BindVertexArray(0);
     }
@@ -972,16 +999,28 @@ public sealed class DoodadRenderer : IDisposable
         else { UploadUv(uv, _uUvXform); _uvDirty = true; }
     }
 
-    private void DrawList(List<Instance> list, Matrix4 vp, Frustum frustum, Vector3 camPos, float maxDist2, int baseHl, bool selectable)
+    // noggit-cinder's ModelInstance::isInRenderDist. dist = distance(camera, center) - bounding
+    // radius * scale; cull when dist >= render distance, then small objects cull sooner by size
+    // category: size_cat < 1 -> 300, size_cat < 4 -> 500, size_cat < 25 -> 1000. A bigger render
+    // distance therefore only adds large far objects, not every small one. Frustum test unchanged.
+    private static bool CullInstance(in Instance inst, Vector3 camPos, float maxDist, Frustum frustum)
+    {
+        float dist = (inst.WorldCenter - camPos).Length - inst.Radius;
+        if (dist >= maxDist) return true;
+        float sizeCat = inst.SizeCat;
+        if (sizeCat < 1f && dist > 300f) return true;
+        if (sizeCat < 4f && dist > 500f) return true;
+        if (sizeCat < 25f && dist > 1000f) return true;
+        if (!frustum.IntersectsSphere(inst.WorldCenter, inst.Radius)) return true;
+        return false;
+    }
+
+    private void DrawList(List<Instance> list, Matrix4 vp, Frustum frustum, Vector3 camPos, float maxDist, int baseHl, bool selectable)
     {
         var elapsed = DoodadElapsedMs();
         foreach (var inst in list)
         {
-            var center = Vector3.TransformPosition(inst.Model.Center, inst.Transform);
-            if ((center - camPos).LengthSquared > maxDist2) continue;
-            float scale = MathF.Max(inst.Transform.Row0.Xyz.Length,
-                          MathF.Max(inst.Transform.Row1.Xyz.Length, inst.Transform.Row2.Xyz.Length));
-            if (!frustum.IntersectsSphere(center, inst.Model.Radius * scale)) continue;
+            if (CullInstance(in inst, camPos, maxDist, frustum)) continue;
 
             int hl = selectable && inst.Adt != null && _selected.Contains((inst.Adt, inst.Index)) ? 2 : baseHl;
             GL.Uniform1(_uHighlight, hl);
