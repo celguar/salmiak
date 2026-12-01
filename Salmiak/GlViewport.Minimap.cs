@@ -120,8 +120,10 @@ public sealed partial class GlViewport
         GL.RenderbufferStorage(RenderbufferTarget.Renderbuffer, RenderbufferStorage.DepthComponent24, MinimapTilePx, MinimapTilePx);
         GL.FramebufferRenderbuffer(FramebufferTarget.Framebuffer, FramebufferAttachment.DepthAttachment, RenderbufferTarget.Renderbuffer, depth);
 
-        var terr = new TerrainRenderer { FlatLight = true };
-        var wmos = new WmoRenderer(_mpq) { RenderDistance = float.MaxValue };
+        //The minimap is drawn in one go, so its ground is read where it stands: staging would leave
+        //tiles waiting that nothing ever comes to take in.
+        var terr = new TerrainRenderer { FlatLight = true, StageTextures = false };
+        var wmos = new WmoRenderer(_mpq) { RenderDistance = float.MaxValue, StageTextures = false };
         var editedAdts = _editedTiles.Values.ToList();
         terr.SetVisible(editedAdts, _texCache);
         wmos.Load(editedAdts, _texCache);

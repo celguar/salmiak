@@ -108,7 +108,8 @@ public sealed partial class GlViewport
             ? (PaintLayer == 0 ? "base layer (replaces)" : "blend (auto layer)") : "";
 
         string coords = CursorOverMinimap() ? "" : BuildCoordsText();
-        string stats = $"{_fps:F0} fps · {_frameMsAvg:F1} ms";
+        string stats = $"{_fps:F0} fps · {_frameMsAvg:F1} ms" +
+            (_phaseText != "" ? $" · {_phaseText}" : "");
 
         var hud = new HudState(_loading, banner, bannerColor, bannerSub, bannerSubColor,
             layerInfo, paintPath, paintName, paintSub, coords, BuildHelpText(), stats);

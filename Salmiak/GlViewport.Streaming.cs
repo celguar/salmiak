@@ -96,6 +96,25 @@ public sealed partial class GlViewport
     [System.ComponentModel.DesignerSerializationVisibility(System.ComponentModel.DesignerSerializationVisibility.Hidden)]
     public int WmoBuildBudget { get; set; } = 8;
 
+    //Ground textures handed to the card per rendered frame. A ground texture is a couple of MB of
+    //pixels by the time it gets here, already read and decoded away from the frame, so this is the
+    //one number that says how fast walking onto new tiles settles them: too high and a frame stops
+    //for the uploads, too low and the ground takes longer to arrive.
+    [System.ComponentModel.DesignerSerializationVisibility(System.ComponentModel.DesignerSerializationVisibility.Hidden)]
+    public int TextureUploadBudget { get; set; } = 6;
+
+    //Blend and shadow maps per frame. These are the tile's own bytes, so there is nothing to read:
+    //what costs the frame is making the texture and giving it mipmaps, which is small enough that a
+    //whole tile's worth fits in one frame.
+    [System.ComponentModel.DesignerSerializationVisibility(System.ComponentModel.DesignerSerializationVisibility.Hidden)]
+    public int MapUploadBudget { get; set; } = 96;
+
+    //Chunks of the ground that are still waiting for a texture or a map, and the models' batches
+    //still standing in the fallback colour: the loading bar walks these, and the frame's breakdown
+    //says how many were left when it looked.
+    private int _chunksLeft;
+    private int _batchesLeft;
+
     //How many of the tiles this view wants the archive thread has not handed over yet.
     private int MissingTiles((int X, int Y) center)
     {
@@ -293,7 +312,9 @@ public sealed partial class GlViewport
         }
 
         SetTileCount(order.Count);
-        StepColdLoad(MissingTiles(center), pending, _objectsPending,
+        StepColdLoad(MissingTiles(center),
+            pending + (_terrain?.ChunksPending ?? 0),
+            _objectsPending + (_wmos?.BatchesQueued ?? 0),
             _doodads?.ModelsQueued ?? 0);
     }
 

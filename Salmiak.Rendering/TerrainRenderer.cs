@@ -35,8 +35,23 @@ public sealed class TerrainRenderer : IDisposable
         public int  Tex0, Tex1, Tex2, Tex3;
         public int  Alpha1, Alpha2, Alpha3;
         public int  Shadow;
+        // The layer's texture, kept by name while its pixels are still on their way: the loader
+        // thread reads and decodes them away from the frame and the frame uploads them a few at a
+        // time, so a fresh tile says which ground it wants before the ground can be drawn.
+        public string Path0, Path1, Path2, Path3;
+        public ushort Pending;
     }
     private int _fallbackTex;
+
+    // A tile's textures are fetched through the loader thread rather than inside the frame that
+    // built the tile, which is what keeps walking onto new ground from stopping the drawing. A
+    // renderer that draws once and immediately - the minimap's own copy of the ground - asks for
+    // the old synchronous door instead, where waiting for the pixels is what it wants.
+    public bool StageTextures { get; set; } = true;
+
+    // Chunks still waiting for a texture or a blend map: only the count matters to the frame, and
+    // it is what drives the pass that hands the waiting things over.
+    private int _pendingChunks;
 
     private int _waterShader, _uWaterMVP, _uWaterCamPos, _uWaterFogColor, _uWaterFogRange, _uWaterHighlight, _uWaterFogRate;
 
@@ -54,12 +69,16 @@ public sealed class TerrainRenderer : IDisposable
         public ChunkDraw[] Draws = [];
         public int WaterVao, WaterVbo, WaterEbo, WaterIndexCount;
         public Vector3 BoundsMin, BoundsMax;
+        //Which of this tile's chunks are still waiting for something to be uploaded. The frame
+        //only looks at these, so a settled map pays nothing for the staging.
+        public List<int> Waiting = new();
     }
     private readonly Dictionary<AdtFile, Tile> _tiles = new();
 
     public int SetVisible(IReadOnlyCollection<AdtFile> adts, TextureCache? tex, int maxBuilds = int.MaxValue)
     {
         if (_shader == 0) { _shader = CreateShader(); CacheUniforms(); }
+        _texCache = tex;
         if (_waterShader == 0)
         {
             _waterShader = CreateWaterShader();
@@ -81,7 +100,7 @@ public sealed class TerrainRenderer : IDisposable
         foreach (var adt in adts)
         {
             if (_tiles.ContainsKey(adt)) continue;
-            if (built < maxBuilds) { _tiles[adt] = BuildTile(adt, tex); built++; }
+            if (built < maxBuilds) { _tiles[adt] = BuildTile(adt, tex, StageTextures); built++; }
             else pending++;
         }
 
@@ -89,13 +108,91 @@ public sealed class TerrainRenderer : IDisposable
         return pending;
     }
 
-    private Tile BuildTile(AdtFile adt, TextureCache? tex)
+    //How many chunks of the ground this view holds are still waiting for a texture, a blend map or
+    //a shadow map: the frame that is drawing spends its time on a few of them, in the order the
+    //camera reached them, so the ground nearest the player settles first. A texture's pixels have
+    //already been read and decoded by the loader thread by the time this runs, so what is left here
+    //is the upload itself: the card, not the archive. A chunk that is still waiting is not drawn at
+    //all rather than drawn with the wrong ground, which is what a tile arriving looks like anyway.
+    public int DrainUploads(int maxTextures, int maxMaps)
+    {
+        var tex = _texCache;
+        if (tex == null) return _pendingChunks;
+
+        //What the loader thread finished decoding, a few this frame. This happens whether or not a
+        //chunk is waiting for the moment: a model asked for its ground on its own, so the pixels
+        //still have to reach the card, and the batches below are waiting for the same ids.
+        tex.UploadPending(Math.Max(0, maxTextures));
+        if (_pendingChunks == 0) return 0;
+
+        var texBudget = Math.Max(0, maxTextures);
+        var mapBudget = Math.Max(0, maxMaps);
+
+        foreach (var e in _tiles)
+        {
+            var tile = e.Value;
+            if (tile.Waiting.Count == 0) continue;
+            var adt = e.Key;
+
+            for (int w = tile.Waiting.Count - 1; w >= 0; w--)
+            {
+                //A draw is a value, not an object: what gets settled below has to be put back into
+                //the tile's own array, or the frame reads the same waiting copy again next frame and
+                //the chunk is never drawn at all.
+                var at = tile.Waiting[w];
+                var cd = tile.Draws[at];
+                var chunk = adt.Chunks[cd.Cr, cd.Cc];
+                int waiting = cd.Pending;
+                if (chunk == null)
+                {
+                    tile.Waiting.RemoveAt(w);
+                    _pendingChunks--;
+                    continue;
+                }
+
+                if ((waiting & 15) != 0)
+                {
+                    if ((waiting & 1) != 0 && texBudget > 0 && (cd.Tex0 = tex.TryGet(cd.Path0)) != 0) { waiting &= ~1; texBudget--; }
+                    if ((waiting & 2) != 0 && texBudget > 0 && (cd.Tex1 = tex.TryGet(cd.Path1)) != 0) { waiting &= ~2; texBudget--; }
+                    if ((waiting & 4) != 0 && texBudget > 0 && (cd.Tex2 = tex.TryGet(cd.Path2)) != 0) { waiting &= ~4; texBudget--; }
+                    if ((waiting & 8) != 0 && texBudget > 0 && (cd.Tex3 = tex.TryGet(cd.Path3)) != 0) { waiting &= ~8; texBudget--; }
+                }
+                //The blend maps and the shadow map are the tile's own bytes, so there is nothing to
+                //wait for: what costs the frame is making the texture and giving it mipmaps, which is
+                //why they get their own budget rather than sharing the ground textures'.
+                if ((waiting & 16) != 0 && mapBudget > 0) { cd.Alpha1 = chunk.AlphaMaps[0] is byte[] m0 ? tex.UploadAlpha(m0) : 0; waiting &= ~16; mapBudget--; }
+                if ((waiting & 32) != 0 && mapBudget > 0) { cd.Alpha2 = chunk.AlphaMaps[1] is byte[] m1 ? tex.UploadAlpha(m1) : 0; waiting &= ~32; mapBudget--; }
+                if ((waiting & 64) != 0 && mapBudget > 0) { cd.Alpha3 = chunk.AlphaMaps[2] is byte[] m2 ? tex.UploadAlpha(m2) : 0; waiting &= ~64; mapBudget--; }
+                if ((waiting & 128) != 0 && mapBudget > 0) { cd.Shadow = chunk.ShadowMap is byte[] ms ? tex.UploadAlpha(ms) : 0; waiting &= ~128; mapBudget--; }
+
+                cd.Pending = (ushort)waiting;
+                tile.Draws[at] = cd;
+                if (waiting == 0)
+                {
+                    tile.Waiting.RemoveAt(w);
+                    _pendingChunks--;
+                }
+            }
+        }
+        if (_pendingChunks < 0) _pendingChunks = 0;
+        return _pendingChunks;
+    }
+
+    //Chunks still waiting for something handed to the GPU, for the loading bar and for the frame's
+    //own breakdown: a tile whose ground is all uploaded costs this nothing at all.
+    public int ChunksPending => _pendingChunks;
+
+    private TextureCache? _texCache;
+
+    private Tile BuildTile(AdtFile adt, TextureCache? tex, bool stage)
     {
         var verts           = new List<float>();
         var drawList        = new List<ChunkDraw>();
         var chunkIndexLists = new List<List<uint>>();
         var min = new Vector3(float.MaxValue);
         var max = new Vector3(float.MinValue);
+        //The chunks that still want something handed to the GPU, by index into this tile's draws.
+        var waitingDraws    = new List<int>();
 
         for (int cy = 0; cy < AdtFile.ChunksPerSide; cy++)
         for (int cx = 0; cx < AdtFile.ChunksPerSide; cx++)
@@ -121,15 +218,43 @@ public sealed class TerrainRenderer : IDisposable
                 NLayers    = Math.Max(1, chunk.NLayers),
                 Cr = cy, Cc = cx,
             };
-            cd.Tex0 = GetTex(tex, adt, chunk, 0);
-            if (chunk.NLayers > 1) { cd.Tex1 = GetTex(tex, adt, chunk, 1); cd.Alpha1 = GetAlpha(tex, chunk, 0); }
-            if (chunk.NLayers > 2) { cd.Tex2 = GetTex(tex, adt, chunk, 2); cd.Alpha2 = GetAlpha(tex, chunk, 1); }
-            if (chunk.NLayers > 3) { cd.Tex3 = GetTex(tex, adt, chunk, 3); cd.Alpha3 = GetAlpha(tex, chunk, 2); }
-            if (tex != null && chunk.ShadowMap != null) cd.Shadow = tex.UploadAlpha(chunk.ShadowMap);
+            cd.Path0 = TexPath(adt, chunk, 0);
+            cd.Path1 = TexPath(adt, chunk, 1);
+            cd.Path2 = TexPath(adt, chunk, 2);
+            cd.Path3 = TexPath(adt, chunk, 3);
+            if (tex != null && stage)
+            {
+                // The texture is only asked for here: its pixels come from the loader thread and
+                // the frame uploads them later, so a layer that is still waiting leaves the chunk
+                // undrawn rather than stopping the frame.
+                ushort waiting = 0;
+                if (cd.Path0 != "") { tex.RequestDecode(cd.Path0); cd.Tex0 = tex.TryGet(cd.Path0); if (cd.Tex0 == 0) waiting |= 1; }
+                if (cd.Path1 != "") { tex.RequestDecode(cd.Path1); cd.Tex1 = tex.TryGet(cd.Path1); if (cd.Tex1 == 0) waiting |= 2; }
+                if (cd.Path2 != "") { tex.RequestDecode(cd.Path2); cd.Tex2 = tex.TryGet(cd.Path2); if (cd.Tex2 == 0) waiting |= 4; }
+                if (cd.Path3 != "") { tex.RequestDecode(cd.Path3); cd.Tex3 = tex.TryGet(cd.Path3); if (cd.Tex3 == 0) waiting |= 8; }
+                //The blend maps and the shadow map are the tile's own bytes, already in hand, but
+                //each is still its own texture to make and to give it mipmaps, so they wait for the
+                //frame's budget like everything else that is made per chunk.
+                if (chunk.NLayers > 1 && chunk.AlphaMaps[0] != null) waiting |= 16;
+                if (chunk.NLayers > 2 && chunk.AlphaMaps[1] != null) waiting |= 32;
+                if (chunk.NLayers > 3 && chunk.AlphaMaps[2] != null) waiting |= 64;
+                if (chunk.ShadowMap != null) waiting |= 128;
+                cd.Pending = waiting;
+                if (waiting != 0) waitingDraws.Add(drawList.Count);
+            }
+            else
+            {
+                cd.Tex0 = GetTex(tex, adt, chunk, 0);
+                if (chunk.NLayers > 1) { cd.Tex1 = GetTex(tex, adt, chunk, 1); cd.Alpha1 = GetAlpha(tex, chunk, 0); }
+                if (chunk.NLayers > 2) { cd.Tex2 = GetTex(tex, adt, chunk, 2); cd.Alpha2 = GetAlpha(tex, chunk, 1); }
+                if (chunk.NLayers > 3) { cd.Tex3 = GetTex(tex, adt, chunk, 3); cd.Alpha3 = GetAlpha(tex, chunk, 2); }
+                if (tex != null && chunk.ShadowMap != null) cd.Shadow = tex.UploadAlpha(chunk.ShadowMap);
+            }
             drawList.Add(cd);
         }
 
-        var tile = new Tile { Draws = drawList.ToArray() };
+        var tile = new Tile { Draws = drawList.ToArray(), Waiting = waitingDraws };
+        _pendingChunks += waitingDraws.Count;
         if (min.X > max.X) { min = max = Vector3.Zero; }
 
         tile.Vao = GL.GenVertexArray();
@@ -166,7 +291,7 @@ public sealed class TerrainRenderer : IDisposable
         if (_tiles.TryGetValue(adt, out var old))
         {
             FreeTile(old);
-            _tiles[adt] = BuildTile(adt, tex);
+            _tiles[adt] = BuildTile(adt, tex, false);
         }
     }
 
@@ -216,7 +341,7 @@ public sealed class TerrainRenderer : IDisposable
         if (min.X <= max.X) { tile.BoundsMin = Vector3.ComponentMin(tile.BoundsMin, min); tile.BoundsMax = Vector3.ComponentMax(tile.BoundsMax, max); }
     }
 
-    private static void FreeTile(Tile t)
+    private void FreeTile(Tile t)
     {
         GL.DeleteVertexArray(t.Vao);
         GL.DeleteBuffer(t.Vbo);
@@ -229,6 +354,10 @@ public sealed class TerrainRenderer : IDisposable
             if (d.Shadow != 0) GL.DeleteTexture(d.Shadow);
         }
         if (t.WaterVao != 0) { GL.DeleteVertexArray(t.WaterVao); GL.DeleteBuffer(t.WaterVbo); GL.DeleteBuffer(t.WaterEbo); }
+        //Whatever it was still waiting for goes with it: the view no longer wants that ground, so
+        //nothing is left to upload and the count of waiting chunks must not keep the load going.
+        if (t.Waiting.Count > 0 && _pendingChunks >= t.Waiting.Count) _pendingChunks -= t.Waiting.Count;
+        t.Waiting.Clear();
     }
 
     public bool TryGetChunkShadow(AdtFile adt, int cr, int cc, out int glId)
@@ -361,7 +490,9 @@ public sealed class TerrainRenderer : IDisposable
             GL.BindVertexArray(tile.Vao);
             foreach (var cd in tile.Draws)
             {
-                if (cd.Ebo == 0 || cd.IndexCount == 0) continue;
+                //A chunk whose ground has not all arrived is not drawn at all: half a tile's layers
+                //missing would read as ground that changes colour as it streams in.
+                if (cd.Ebo == 0 || cd.IndexCount == 0 || cd.Pending != 0) continue;
                 GL.Uniform1(_uNLayers, cd.NLayers);
                 GL.Uniform1(_uHasShadow, cd.Shadow != 0 ? 1 : 0);
                 Bind(0, cd.Tex0 != 0 ? cd.Tex0 : fb);
@@ -506,12 +637,21 @@ public sealed class TerrainRenderer : IDisposable
         v[idxB * 8 + 3] = nx; v[idxB * 8 + 4] = ny; v[idxB * 8 + 5] = nz;
     }
 
+    //Which ground a layer of a chunk wants, by name: "" when there is none. Kept apart from asking
+    //for it because the staged path wants the name to remember until the pixels arrive.
+    private static string TexPath(AdtFile adt, MapChunk chunk, int layer)
+    {
+        if (layer >= chunk.NLayers) return "";
+        uint idx = chunk.Layers[layer].TextureIndex;
+        if (idx >= (uint)adt.Textures.Count) return "";
+        return adt.Textures[(int)idx];
+    }
+
     private static int GetTex(TextureCache? tex, AdtFile adt, MapChunk chunk, int layer)
     {
-        if (tex == null || layer >= chunk.NLayers) return 0;
-        uint idx = chunk.Layers[layer].TextureIndex;
-        if (idx >= (uint)adt.Textures.Count) return 0;
-        return tex.Get(adt.Textures[(int)idx]);
+        if (tex == null) return 0;
+        var path = TexPath(adt, chunk, layer);
+        return path == "" ? 0 : tex.Get(path);
     }
 
     private static int GetAlpha(TextureCache? tex, MapChunk chunk, int mapIdx)

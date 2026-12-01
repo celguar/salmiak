@@ -62,6 +62,18 @@ public sealed class WmoRenderer : IDisposable
 
     public DoodadRenderer? DoodadSink { get; set; }
 
+    //A model's ground is asked for rather than read: the loader thread opens and decodes it away
+    //from the frame, the frame uploads it a few per frame, and a batch whose ground is still coming
+    //is drawn in the fallback colour and settled later without uploading its geometry again. What
+    //still had to be paid inside the frame was reading the root and its groups and their triangles.
+    //A drawing that wants its models whole in one go - a thumbnail, a preview - asks for the old
+    //synchronous door instead.
+    public bool StageTextures { get; set; } = true;
+
+    //Batches whose ground has not arrived yet, by group and slot: the geometry is on the card
+    //already, so settling one costs filling in a number.
+    private readonly List<(GpuGroup, int, string)> _pendingBatches = new();
+
     public WmoRenderer(MpqManager mpq) => _mpq = mpq;
 
     public bool TryGetModelAabb(string path, out Vector3 min, out Vector3 max)
@@ -111,6 +123,45 @@ public sealed class WmoRenderer : IDisposable
             EmitInteriorDoodads(wmo.Root, w.DoodadSet, transform);
         }
         return pending;
+    }
+
+    //Fills in the ground of the batches that were drawn before it arrived: their geometry is already
+    //on the card, so settling one costs an id rather than another upload. Run every frame, after the
+    //textures the cache finished decoding have been handed over.
+    public int FillPendingBatches()
+    {
+        if (_tex == null) return _pendingBatches.Count;
+        for (int i = _pendingBatches.Count - 1; i >= 0; i--)
+        {
+            var (g, k, path) = _pendingBatches[i];
+            int id = _tex.TryGet(path);
+            if (id == 0) continue;
+            var (start, count, _, alphaTest) = g.Batches[k];
+            g.Batches[k] = (start, count, id, alphaTest);
+            _pendingBatches.RemoveAt(i);
+        }
+        return _pendingBatches.Count;
+    }
+
+    //Models' batches still standing in the fallback colour, for the loading bar and for the frame's
+    //breakdown: nothing pays for this once the ground is whole.
+    public int BatchesQueued => _pendingBatches.Count;
+
+    //One model's batches, filled where the frame stands rather than a few frames later. A thumbnail
+    //and a preview are seen the moment they are asked for, so a model still in the stand-in colour
+    //there would read as a broken pick; a walking camera, which is where the stall used to be, never
+    //asks for this. Only the textures that are still missing pay, and only for the model looked at.
+    private void FillBatchesOf(GpuWmo w)
+    {
+        if (_tex == null) return;
+        for (int i = _pendingBatches.Count - 1; i >= 0; i--)
+        {
+            var (g, k, path) = _pendingBatches[i];
+            if (!w.Groups.Contains(g)) continue;
+            var (start, count, _, alphaTest) = g.Batches[k];
+            g.Batches[k] = (start, count, _tex.Get(path), alphaTest);
+            _pendingBatches.RemoveAt(i);
+        }
     }
 
     private void EmitInteriorDoodads(WmoFile.Root root, int doodadSet, Matrix4 wmoTransform)
@@ -291,6 +342,15 @@ public sealed class WmoRenderer : IDisposable
         _cpuTexBytes = 0;
     }
 
+    //The rays' cache probed without opening anything: a hit means the pixels are already in hand and
+    //can be uploaded where the frame stands, a miss means the loader thread has to go get them.
+    private (byte[] Rgba, int W, int H) CpuTextureCached(string texPath)
+    {
+        texPath = texPath.Replace('/', '\\');
+        if (_cpuTex.TryGetValue(texPath, out var hit)) return hit;
+        return (new byte[0], 0, 0);
+    }
+
     //A BLP decoded for the rays, kept until the pixel budget is over. The upload reads it through
     //the same door, so a WMO that is drawn as well as baked pays for its bark and leaves once, and
     //a later bake of the same stretch pays not at all. A texture that could not be read is kept
@@ -348,11 +408,28 @@ public sealed class WmoRenderer : IDisposable
             int texId = 0;
             if (!string.IsNullOrEmpty(b.TexturePath) && _tex != null)
             {
-                //The pixels come from the CPU cache the rays read as well, so a WMO that is both
-                //drawn and baked is decoded once, not twice. A texture that could not be read goes
-                //the way it always did, through the cache's own read and fallback.
-                var (trgb, tw, th) = CpuTexture(b.TexturePath);
-                texId = tw > 0 ? _tex.GetOrUploadDecoded(b.TexturePath, trgb, tw, th) : _tex.Get(b.TexturePath);
+                //The rays' own decoded pixels are used when they are already there, so a model that
+                //is both drawn and baked pays for its bark once. When they are not, the staged door
+                //asks the loader thread for them: the geometry is uploaded now, its ground arrives a
+                //frame or two later, and a batch that is still waiting stands in brown. Reading a
+                //BLP and decoding it here is what used to stop the frame.
+                var (trgb, tw, th) = CpuTextureCached(b.TexturePath);
+                if (tw > 0) texId = _tex.GetOrUploadDecoded(b.TexturePath, trgb, tw, th);
+                else if (StageTextures)
+                {
+                    _tex.RequestDecode(b.TexturePath);
+                    texId = _tex.TryGet(b.TexturePath);
+                    if (texId == 0)
+                    {
+                        texId = _tex.FallbackId();
+                        _pendingBatches.Add((g, i, b.TexturePath));
+                    }
+                }
+                else
+                {
+                    var (rgb, w, h) = CpuTexture(b.TexturePath);
+                    texId = w > 0 ? _tex.GetOrUploadDecoded(b.TexturePath, rgb, w, h) : _tex.Get(b.TexturePath);
+                }
             }
             batches[i] = (b.IndexStart, b.IndexCount, texId, b.AlphaTest);
         }
@@ -521,6 +598,7 @@ public sealed class WmoRenderer : IDisposable
         if (_shader == 0) CreateShader();
         var wmo = GetWmo(path);
         if (wmo == null) return null;
+        FillBatchesOf(wmo);
         EnsureThumbFbo(size);
 
         var center = wmo.Center;
@@ -614,6 +692,7 @@ public sealed class WmoRenderer : IDisposable
         if (_shader == 0) CreateShader();
         var wmo = GetWmo(def.ModelPath);
         if (wmo == null) return;
+        FillBatchesOf(wmo);
 
         var vp = camera.View * camera.Projection(aspect);
         var transform = BuildTransform(def);

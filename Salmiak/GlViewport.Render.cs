@@ -44,6 +44,31 @@ public sealed partial class GlViewport
 
     private int _tickNo;
 
+    //Where a frame's time went, so a stall can be pointed at a phase rather than guessed at. A
+    //walking camera that stops for a second reads as one number today; with the phases kept apart it
+    //says whether the frame was asking for work, handing it to the card or drawing at all. The
+    //figures walked to the status line and to the log are averages over the same second the fps come
+    //from, and the waiting counts say how much was still settling when the frame looked.
+    private double _accOtherMs, _accStreamMs, _accUploadMs, _accDrawMs;
+    private int _accFrames;
+    private int _accWaitChunks, _accWaitBatches, _accWaitModels, _accWaitTiles;
+    private int _accWaitPixels, _accWaitAsked;
+    private string _phaseText = "";
+    private bool _reportPhase;
+    //Reads the frame's phases apart: it answers "what came since the last asking", which is why it is
+    //asked at each door of the frame and nothing else asks from it. It is born with the first frame,
+    //so the first answer is a real one and not the time the window had been open.
+    private System.Diagnostics.Stopwatch? _phaseClock;
+
+    //One asking of that clock, already in milliseconds. Nothing else in the window asks from it, so
+    //each answer is the cost of the code that ran between two doors and the whole frame is counted
+    //exactly once.
+    private double PhaseMark()
+    {
+        var clock = _phaseClock ??= new System.Diagnostics.Stopwatch();
+        return clock.ElapsedTicks * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+    }
+
     private void OnRenderTick(TimeSpan _)
     {
         RenderTarget.Screen = Framebuffer;
@@ -91,6 +116,17 @@ public sealed partial class GlViewport
             _frameMsAvg = (float)(_frameMsAccum / Math.Max(1, _fpsCount));
             _fpsCount = 0; _frameMsAccum = 0;
             _fpsWindowStart = nowMs;
+
+            //The phase the frame time went into, once a second, and only when something was
+            //settling: an idle window that is only drawing has nothing to say about it, and the log
+            //would otherwise fill itself every second of every visit.
+            SetPhaseText();
+            if (_reportPhase) Notify?.Invoke($"Frame work: {_phaseText}");
+            _accOtherMs = _accStreamMs = _accUploadMs = _accDrawMs = 0d;
+            _accWaitChunks = _accWaitBatches = _accWaitModels = _accWaitTiles = 0;
+            _accWaitPixels = _accWaitAsked = 0;
+            _accFrames = 0;
+            _reportPhase = false;
         }
     }
 
@@ -152,11 +188,24 @@ public sealed partial class GlViewport
         if (active) ProcessKeyboardInput(dt);
         if (active && (EditMode || TextureMode) && !DoodadMode && !WmoMode && !_blendMode && !GenerateMode &&
             !_areaMode && !_hmPlacing && !BakeChunksMode && _lmb) EditStep(dt);
+
+        var other = PhaseMark();
+
         UpdateStreaming();
         StepWmoColdLoad();
 
+        var stream = PhaseMark();
+        //Ground and models that are still coming in are handed over a few per rendered frame, in the
+        //order the camera reached them. By the time a texture gets here its bytes have already been
+        //read and decoded away from the frame, so the only cost left is the upload itself: what used
+        //to stop the frame was the archive and the decoding sitting on this side of the door.
+        _chunksLeft = _terrain != null ? _terrain.DrainUploads(TextureUploadBudget, MapUploadBudget) : 0;
+        _batchesLeft = _wmos != null ? _wmos.FillPendingBatches() : 0;
+
         if (_doodads != null && _doodads.DrainReady() > 0) RefreshPlacements();
         DrainMinimap();
+
+        var upload = PhaseMark();
 
         GL.Clear(ClearBufferMask.ColorBufferBit | ClearBufferMask.DepthBufferBit);
 
@@ -170,6 +219,7 @@ public sealed partial class GlViewport
             DrawOverlay();
             if (!_coldLoad) _loadScreen.Disable();
             CameraUpdated?.Invoke(_camera.Position);
+            PhaseFrame(other, stream, upload);
             return;
         }
 
@@ -305,6 +355,49 @@ public sealed partial class GlViewport
 
         DrawOverlay();
 
+        PhaseFrame(other, stream, upload);
         CameraUpdated?.Invoke(_camera.Position);
+    }
+
+    //One frame's time, split at the four doors it passes: the window and its input, asking the loaders
+    //for work, handing whatever is waiting to the card, and drawing. The clock this reads only ever
+    //answers "what came since the last time you asked", so asking at each door is what keeps them
+    //apart. The very first answer reaches back to the clock's birth rather than to a previous frame,
+    //so that one sample is left out.
+    private void PhaseFrame(double other, double stream, double upload)
+    {
+        var draw = PhaseMark();
+        _accOtherMs += other;
+        _accStreamMs += stream;
+        _accUploadMs += upload;
+        _accDrawMs += draw;
+
+        var models = _doodads?.ModelsQueued ?? 0;
+        var tiles = MissingTiles(CameraTile());
+        //The loader thread's own backlog: how many textures it has still to read and how many it has
+        //already decoded but the frames have not put on the card yet. A walking camera that stops
+        //while this is large is waiting for the archive, not for the card, and the numbers say so.
+        var pixels = _texCache?.PixelsQueued ?? 0;
+        var asked = _texCache?.DecodesQueued ?? 0;
+        _accWaitChunks = Math.Max(_accWaitChunks, _chunksLeft);
+        _accWaitBatches = Math.Max(_accWaitBatches, _batchesLeft);
+        _accWaitModels = Math.Max(_accWaitModels, models);
+        _accWaitTiles = Math.Max(_accWaitTiles, tiles);
+        _accWaitPixels = Math.Max(_accWaitPixels, pixels);
+        _accWaitAsked = Math.Max(_accWaitAsked, asked);
+        if (_chunksLeft > 0 || _batchesLeft > 0 || models > 0 || tiles > 0 || pixels > 0 || asked > 0) _reportPhase = true;
+        _accFrames++;
+    }
+
+    //The breakdown, averaged over the same second the fps are counted over: what a frame spent at
+    //each door, and the worst number of things still settling inside that second.
+    private void SetPhaseText()
+    {
+        if (_accFrames == 0) { _phaseText = ""; return; }
+        double n = _accFrames;
+        _phaseText =
+            $"other {_accOtherMs / n:F1} · stream {_accStreamMs / n:F1} · upload {_accUploadMs / n:F1} · draw {_accDrawMs / n:F1} ms" +
+            $" · waiting {_accWaitChunks} chunks, {_accWaitBatches} batches, {_accWaitModels} models, {_accWaitTiles} tiles" +
+            $" · loader {_accWaitPixels} decoded, {_accWaitAsked} asked";
     }
 }
