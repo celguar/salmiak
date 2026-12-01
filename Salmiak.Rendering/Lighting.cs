@@ -70,7 +70,29 @@ public static class Lighting
         SceneEnv.Diffuse = (Vector3) sky.Diffuse;
         SceneEnv.HorizonColor = (Vector3) sky.FogColor;
         SceneEnv.ZenithColor = (Vector3) sky.SkyTop;
+        SceneEnv.ShadowColor = ShadowOf((Vector3) sky.Ambient);
+        SceneEnv.ShadowOpacity = sky.ShadowOpacity;
         EditorFogBand(sky.FogEndYards, sky.FogMultiplier);
+    }
+
+    // The colour the client's shadow pass is drawn in, and the band that says how much of it lands.
+    // Its light state keeps a shadow colour of its own (DayNight::SetLightColors, 0x7EE750: the band
+    // 1 ambient with each channel (c + 3)·85 >> 8, and the alpha of that colour set from the band 8
+    // shadow entry), that colour becomes an eight-by-eight texture of its own (CWorld::SetShadowColor,
+    // 0x780660), and the chunk's shadow pass is one more blend drawn with that texture and the shadow
+    // map as its two stages (CMapRenderChunk::RenderMultiPassAlpha, 0x7D0D70). So shadowed ground is
+    // mixed toward the tint by the band's byte, not multiplied by it: the tint alone is the zone's
+    // ambient at about a third of itself - a whole byte of the band rather than a float scale, which
+    // is what keeps the tint the client's own byte arithmetic gives, and the default 0x7f7f7f of a
+    // zone with nothing to read darkens to 43. The strength is the zone's own byte: the bands of this
+    // data carry it in the 0x42..0xCC range, so a stock shadow is well short of the tint.
+    private static Vector3 ShadowOf(Vector3 ambient)
+        => new(ShadowOfChannel(ambient.X), ShadowOfChannel(ambient.Y), ShadowOfChannel(ambient.Z));
+
+    private static float ShadowOfChannel(float channel)
+    {
+        var c = (int)Math.Clamp(MathF.Round(channel * 255f), 0f, 255f);
+        return ((c + 3) * 85 >> 8) / 255f;
     }
 
     // The fog band the scene draws with, from the zone's own distance and multiplier. The client
@@ -101,6 +123,8 @@ public static class Lighting
     {
         SceneEnv.Ambient = new(0.498f, 0.498f, 0.498f);
         SceneEnv.Diffuse = new(1f, 1f, 1f);
+        SceneEnv.ShadowColor = ShadowOf(SceneEnv.Ambient);
+        SceneEnv.ShadowOpacity = ZoneLighting.ShadowOpacityFallback;
         EditorFogBand(0f, 0f);
     }
 }

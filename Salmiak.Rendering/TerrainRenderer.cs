@@ -24,7 +24,7 @@ public sealed class TerrainRenderer : IDisposable
     private int _uTex0, _uTex1, _uTex2, _uTex3;
     private int _uAlpha1, _uAlpha2, _uAlpha3, _uShadow;
     private int _uCamPos, _uFogColor, _uFogRange, _uLightTint, _uFlatLight, _uShadowHi;
-    private int _uSunDir, _uAmbient, _uDiffuse, _uFogRate, _uSpec;
+    private int _uSunDir, _uAmbient, _uDiffuse, _uFogRate, _uSpec, _uShadowColor, _uShadowOpacity;
 
     private struct ChunkDraw
     {
@@ -349,6 +349,9 @@ public sealed class TerrainRenderer : IDisposable
         var dif = SceneEnv.Diffuse;
         GL.Uniform3(_uDiffuse, ref dif);
         GL.Uniform1(_uSpec, SceneEnv.Specular);
+        var shadow = SceneEnv.ShadowColor;
+        GL.Uniform3(_uShadowColor, ref shadow);
+        GL.Uniform1(_uShadowOpacity, SceneEnv.ShadowOpacity);
         GL.Uniform1(_uFlatLight, FlatLight ? 1 : 0);
         GL.Uniform1(_uShadowHi, HighlightShadows ? 1 : 0);
         int fb = Fallback();
@@ -555,6 +558,8 @@ public sealed class TerrainRenderer : IDisposable
         _uAmbient = GL.GetUniformLocation(_shader, "uAmbient");
         _uDiffuse = GL.GetUniformLocation(_shader, "uDiffuse");
         _uSpec = GL.GetUniformLocation(_shader, "uSpec");
+        _uShadowColor = GL.GetUniformLocation(_shader, "uShadowColor");
+        _uShadowOpacity = GL.GetUniformLocation(_shader, "uShadowOpacity");
     }
 
     private static int CreateShader()
@@ -594,6 +599,8 @@ public sealed class TerrainRenderer : IDisposable
             uniform vec3 uAmbient;
             uniform vec3 uDiffuse;
             uniform float uSpec;
+            uniform vec3 uShadowColor;
+            uniform float uShadowOpacity;
             out vec4 FragColor;
             void main() {
                 vec2 dUV = vUV * 8.0;
@@ -662,10 +669,16 @@ public sealed class TerrainRenderer : IDisposable
                 vec3 spc = vec3(texA * pow(sheen, 20.0) * uSpec);
                 vec3 lit = clamp(col * (currColor + lDiffuse + spc), 0.0, 1.0);
 
-                //Shadowed ground is dimmed after the light rather than inside it, which is how the
-                //client and Noggit leave a bake readable.
+                //A shadow blends the ground toward the zone's shadow colour by the band's own byte,
+                //which is what the client's second pass does and why a shadow in game keeps the
+                //texture in it: its shadow map is the MCSH bits blown up to whole texels of zero or
+                //full (ExpandShadowBitsToTexels, 0x7B7930, over s_shadowTexel = {0x0000, 0xFFFF}), so
+                //a covered cell says how much of the pass lands, and the pass's alpha is the shadow
+                //band's byte on top of that. Noggit's own terrain multiplies by one minus its map,
+                //which reads right over the soft gradient its bake leaves but goes to black inside a
+                //stock shadow, where a 1-bit cell reaches one and leaves nothing behind to keep.
                 float shTex = (uHasShadow == 1) ? texture(uShadow, sUV).r : 0.0;
-                lit *= (1.0 - shTex);
+                lit = mix(lit, uShadowColor, shTex * uShadowOpacity);
                 lit *= uLightTint;
                 //Highlight is a display aid for the shadow sidebar, and nothing else: the Blizzard
                 //dimming above is what the client does and it is hard to read on grass or dark rock,

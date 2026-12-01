@@ -139,7 +139,14 @@ public sealed class ZoneLighting
 
     public readonly record struct Sampled(
         Vector3 Ambient, Vector3 Diffuse, Vector3 SkyTop, Vector3 FogColor,
-        float FogEndYards, float FogMultiplier);
+        float FogEndYards, float FogMultiplier, float ShadowOpacity);
+
+    // The strength a shadow darkens the ground with, the red byte of the zone's own shadow band as
+    // a fraction. The client's shadow pass is an alpha blend, so this is that pass's alpha rather
+    // than a darkening: the vanilla bands carry it anywhere from 0x42 to 0xCC, with 0x4D and 0x42
+    // the pair most zones settle on, and a zone that never set the band is left at that same value
+    // so its shadows still read instead of going clear.
+    public const float ShadowOpacityFallback = 0x4D / 255f;
 
     private const float MapHalf = 32f * TileSize;
 
@@ -176,7 +183,11 @@ public sealed class ZoneLighting
         // the zone did not set one, which is Noggit's own tenth.
         float mult = Lerp(TryFloatBand(defParam, 2, time, 0f), TryFloatBand(zoneParam, 2, time, 0f), bestW);
         if (mult <= 0f) mult = 0.1f;
-        return new Sampled(amb, dif, top, fog, Math.Clamp(fogD, 150f, 5000f), mult);
+        // The shadow band's own colour is unused: only its red byte goes anywhere, and it goes into
+        // the alpha of the client's shadow pass, so the blend reads as one number.
+        float shadow = Lerp(IntBandColor(defParam, 9, time).X, IntBandColor(zoneParam, 9, time).X, bestW);
+        if (shadow <= 0f) shadow = ShadowOpacityFallback;
+        return new Sampled(amb, dif, top, fog, Math.Clamp(fogD, 150f, 5000f), mult, shadow);
     }
 
     private Vector3 IntBandColor(uint param, int band, float time)
