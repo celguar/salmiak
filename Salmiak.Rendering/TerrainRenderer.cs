@@ -24,6 +24,7 @@ public sealed class TerrainRenderer : IDisposable
     private int _uTex0, _uTex1, _uTex2, _uTex3;
     private int _uAlpha1, _uAlpha2, _uAlpha3, _uShadow;
     private int _uCamPos, _uFogColor, _uFogRange, _uLightTint, _uFlatLight, _uShadowHi;
+    private int _uSunDir, _uAmbient, _uDiffuse, _uFogRate, _uSpec;
 
     private struct ChunkDraw
     {
@@ -37,7 +38,7 @@ public sealed class TerrainRenderer : IDisposable
     }
     private int _fallbackTex;
 
-    private int _waterShader, _uWaterMVP, _uWaterCamPos, _uWaterFogColor, _uWaterFogRange, _uWaterHighlight;
+    private int _waterShader, _uWaterMVP, _uWaterCamPos, _uWaterFogColor, _uWaterFogRange, _uWaterHighlight, _uWaterFogRate;
 
     public bool HighlightLiquids { get; set; }
 
@@ -67,6 +68,7 @@ public sealed class TerrainRenderer : IDisposable
             _uWaterFogColor = GL.GetUniformLocation(_waterShader, "uFogColor");
             _uWaterFogRange = GL.GetUniformLocation(_waterShader, "uFogRange");
             _uWaterHighlight = GL.GetUniformLocation(_waterShader, "uHighlight");
+            _uWaterFogRate = GL.GetUniformLocation(_waterShader, "uFogRate");
         }
 
         var wanted = adts as HashSet<AdtFile> ?? new HashSet<AdtFile>(adts);
@@ -337,8 +339,16 @@ public sealed class TerrainRenderer : IDisposable
         var fog = SceneEnv.HorizonColor;
         GL.Uniform3(_uFogColor, ref fog);
         GL.Uniform2(_uFogRange, SceneEnv.FogStart, SceneEnv.FogEnd);
+        GL.Uniform1(_uFogRate, SceneEnv.FogRate);
         var tint = SceneEnv.LightTint;
         GL.Uniform3(_uLightTint, ref tint);
+        var sun = Lighting.SunDir;
+        GL.Uniform3(_uSunDir, ref sun);
+        var amb = SceneEnv.Ambient;
+        GL.Uniform3(_uAmbient, ref amb);
+        var dif = SceneEnv.Diffuse;
+        GL.Uniform3(_uDiffuse, ref dif);
+        GL.Uniform1(_uSpec, SceneEnv.Specular);
         GL.Uniform1(_uFlatLight, FlatLight ? 1 : 0);
         GL.Uniform1(_uShadowHi, HighlightShadows ? 1 : 0);
         int fb = Fallback();
@@ -375,6 +385,7 @@ public sealed class TerrainRenderer : IDisposable
             GL.Uniform3(_uWaterCamPos, ref camPos);
             GL.Uniform3(_uWaterFogColor, ref fog);
             GL.Uniform2(_uWaterFogRange, SceneEnv.FogStart, SceneEnv.FogEnd);
+            GL.Uniform1(_uWaterFogRate, SceneEnv.FogRate);
             GL.Uniform1(_uWaterHighlight, HighlightLiquids ? 1 : 0);
 
             foreach (var tile in visible)
@@ -536,9 +547,14 @@ public sealed class TerrainRenderer : IDisposable
         _uCamPos = GL.GetUniformLocation(_shader, "uCamPos");
         _uFogColor = GL.GetUniformLocation(_shader, "uFogColor");
         _uFogRange = GL.GetUniformLocation(_shader, "uFogRange");
+        _uFogRate = GL.GetUniformLocation(_shader, "uFogRate");
         _uLightTint = GL.GetUniformLocation(_shader, "uLightTint");
         _uFlatLight = GL.GetUniformLocation(_shader, "uFlatLight");
         _uShadowHi = GL.GetUniformLocation(_shader, "uShadowHi");
+        _uSunDir = GL.GetUniformLocation(_shader, "uSunDir");
+        _uAmbient = GL.GetUniformLocation(_shader, "uAmbient");
+        _uDiffuse = GL.GetUniformLocation(_shader, "uDiffuse");
+        _uSpec = GL.GetUniformLocation(_shader, "uSpec");
     }
 
     private static int CreateShader()
@@ -570,9 +586,14 @@ public sealed class TerrainRenderer : IDisposable
             uniform vec3 uCamPos;
             uniform vec3 uFogColor;
             uniform vec2 uFogRange;
+            uniform float uFogRate;
             uniform vec3 uLightTint;
             uniform int uFlatLight;
             uniform int uShadowHi;
+            uniform vec3 uSunDir;
+            uniform vec3 uAmbient;
+            uniform vec3 uDiffuse;
+            uniform float uSpec;
             out vec4 FragColor;
             void main() {
                 vec2 dUV = vUV * 8.0;
@@ -587,12 +608,17 @@ public sealed class TerrainRenderer : IDisposable
                 if (uDebug == 2) { FragColor = vec4(texture(uTex0, dUV).rgb, 1.0); return; }
                 if (uDebug == 3) { FragColor = vec4(vUV, 0.0, 1.0); return; }
                 if (uDebug == 4) {
-                    vec3 sun=normalize(vec3(0.6,1.0,0.4));
-                    float l=0.35+0.65*max(dot(normalize(vNorm),sun),0.0);
-                    FragColor=vec4(vec3(l),1.0); return;
+                    //The light on its own, so a layer's shading can be read without its texture: the
+                    //zone's ambient between a ground tone and a sky tone, plus what the sun adds.
+                    float ndl = clamp(dot(normalize(vNorm), uSunDir), 0.0, 1.0);
+                    vec3 light = mix(uAmbient * 0.699999988, uAmbient * 1.10000002, 0.5 + (0.5 * ndl));
+                    FragColor = vec4(light + uDiffuse * ndl, 1.0); return;
                 }
 
                 vec3 col;
+                //The texture's own alpha rides the sheen below, so the blend keeps it beside the
+                //colour rather than dropping it.
+                float texA = 1.0;
                 if (uIsolate >= 0) {
                     float cov = 1.0;
                     if (uIsolate == 0) col = texture(uTex0, dUV).rgb;
@@ -601,26 +627,45 @@ public sealed class TerrainRenderer : IDisposable
                     else if (uIsolate == 3 && uNLayers > 3) { col = texture(uTex3,dUV).rgb; cov = texture(uAlpha3,aUV).r; }
                     else col = vec3(0.04);
                     col *= mix(0.12, 1.0, cov);
+                    texA = cov;
                 } else {
-                    col = texture(uTex0, dUV).rgb;
-                    if (uNLayers > 1) { float a=texture(uAlpha1,aUV).r; col=mix(col, texture(uTex1,dUV).rgb, a); }
-                    if (uNLayers > 2) { float a=texture(uAlpha2,aUV).r; col=mix(col, texture(uTex2,dUV).rgb, a); }
-                    if (uNLayers > 3) { float a=texture(uAlpha3,aUV).r; col=mix(col, texture(uTex3,dUV).rgb, a); }
+                    vec4 t0 = texture(uTex0, dUV);
+                    col = t0.rgb; texA = t0.a;
+                    if (uNLayers > 1) { float a=texture(uAlpha1,aUV).r; vec4 t=texture(uTex1,dUV); col=mix(col, t.rgb, a); texA=mix(texA, t.a, a); }
+                    if (uNLayers > 2) { float a=texture(uAlpha2,aUV).r; vec4 t=texture(uTex2,dUV); col=mix(col, t.rgb, a); texA=mix(texA, t.a, a); }
+                    if (uNLayers > 3) { float a=texture(uAlpha3,aUV).r; vec4 t=texture(uTex3,dUV); col=mix(col, t.rgb, a); texA=mix(texA, t.a, a); }
                 }
                 if (uFlatLight == 1) {
-                    vec3 nn = normalize(vNorm);
-                    float nd = max(dot(nn, normalize(vec3(0.5, 1.0, 0.4))), 0.0);
+                    //The flat pass the minimap draws keeps the scene's own sun, only without the
+                    //zone's colours, so its tiles still read against the shaded world.
+                    float nd = max(dot(normalize(vNorm), uSunDir), 0.0);
                     FragColor = vec4(col * (0.80 + 0.20 * nd), 1.0);
                     return;
                 }
+
+                //The client's shading, kept as it is: the zone's ambient is mixed between a ground
+                //tone and a sky tone by how much of the sun the surface turns to, the zone's diffuse
+                //adds over that, and a sheen sits where the surface reflects the camera back. The
+                //lit result is clamped before it is fogged, as the client leaves it.
                 vec3 N = normalize(vNorm);
-                vec3 sun = normalize(vec3(0.6, 1.0, 0.4));
-                float ndl = max(dot(N, sun), 0.0);
-                float hemi = 0.5 + 0.5 * clamp(N.y, -1.0, 1.0);
-                vec3 ambient = mix(vec3(0.30,0.32,0.38), vec3(0.55,0.55,0.50), hemi);
+                float nDotL = clamp(dot(N, uSunDir), 0.0, 1.0);
+                vec3 currColor = mix(uAmbient * 0.699999988, uAmbient * 1.10000002, 0.5 + (0.5 * nDotL));
+                vec3 lDiffuse = uDiffuse * nDotL;
+                vec3 reflection = normalize(N - uSunDir);
+                float sheen = max(dot(reflection, normalize(uCamPos - vWorld)), 0.0);
+                //The sheen is the client's own specular terrain pass rather than Noggit's stand-in for
+                //it: the client hands it a white light at the layer's alpha, at a shininess of 20
+                //rather than the 8 Noggit settled on, and at a strength of its own, which the editor
+                //keeps at a half so a sun-facing hillside keeps its colour instead of clipping to
+                //white. The sheen stays where the surface really mirrors the eye, so it still only
+                //shows on the band of ground that leans at the sun the same way the eye does.
+                vec3 spc = vec3(texA * pow(sheen, 20.0) * uSpec);
+                vec3 lit = clamp(col * (currColor + lDiffuse + spc), 0.0, 1.0);
+
+                //Shadowed ground is dimmed after the light rather than inside it, which is how the
+                //client and Noggit leave a bake readable.
                 float shTex = (uHasShadow == 1) ? texture(uShadow, sUV).r : 0.0;
-                float shadow = mix(1.0, 0.45, shTex);
-                vec3 lit = col * (ambient + vec3(1.0,0.96,0.86) * (ndl * 0.85 * shadow));
+                lit *= (1.0 - shTex);
                 lit *= uLightTint;
                 //Highlight is a display aid for the shadow sidebar, and nothing else: the Blizzard
                 //dimming above is what the client does and it is hard to read on grass or dark rock,
@@ -629,8 +674,13 @@ public sealed class TerrainRenderer : IDisposable
                 //mixing by the sampled value keeps the edges of a bake as soft as the shadow itself.
                 if (uShadowHi == 1) lit = mix(lit, lit * 0.22 + vec3(0.28, 0.02, 0.44), shTex);
 
+                //The game's fog is curved over the zone's own band instead of being a straight ramp,
+                //so ground stays clear until it nears the far end. The span is guarded because a
+                //renderer that wants no fog asks for a band that is as good as closed.
                 float dist = length(vWorld - uCamPos);
-                float fog = clamp((dist - uFogRange.x) / (uFogRange.y - uFogRange.x), 0.0, 1.0);
+                float span = max(uFogRange.y - uFogRange.x, 0.001);
+                float f1 = dist * (-(1.0 / span)) + uFogRange.y / span;
+                float fog = 1.0 - min(pow(max(f1, 0.0), uFogRate), 1.0);
                 FragColor = vec4(mix(lit, uFogColor, fog), 1.0);
             }
             """;
@@ -670,6 +720,7 @@ public sealed class TerrainRenderer : IDisposable
             uniform vec3 uCamPos;
             uniform vec3 uFogColor;
             uniform vec2 uFogRange;
+            uniform float uFogRate;
             uniform int uHighlight;
             out vec4 FragColor;
             void main() {
@@ -679,7 +730,9 @@ public sealed class TerrainRenderer : IDisposable
                 else                                 { c = vec3(0.13, 0.34, 0.55); a = 0.55; }
                 if (uHighlight == 1) { c = mix(c, vec3(0.4, 0.9, 1.0), 0.35); a = min(a + 0.2, 1.0); }
                 float dist = length(vWorld - uCamPos);
-                float fog = clamp((dist - uFogRange.x) / (uFogRange.y - uFogRange.x), 0.0, 1.0);
+                float span = max(uFogRange.y - uFogRange.x, 0.001);
+                float f1 = dist * (-(1.0 / span)) + uFogRange.y / span;
+                float fog = 1.0 - min(pow(max(f1, 0.0), uFogRate), 1.0);
                 FragColor = vec4(mix(c, uFogColor, fog), a);
             }
             """;

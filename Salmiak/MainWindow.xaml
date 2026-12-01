@@ -57,6 +57,11 @@
             <DockPanel>
                 <TextBlock x:Name="ToolHud" DockPanel.Dock="Right" Foreground="#9cd9ff"
                            VerticalAlignment="Center" Margin="10,0,4,0" FontSize="11" FontWeight="Bold" />
+                <StackPanel x:Name="DayPanel" DockPanel.Dock="Right" Orientation="Horizontal"
+                            Margin="0,0,10,0">
+                    <TextBlock x:Name="DayText" Foreground="#9cd9ff" FontWeight="Bold" FontSize="11"
+                               VerticalAlignment="Center" Text="Light: 12:00" />
+                </StackPanel>
                 <StackPanel x:Name="ToolbarPanel" Orientation="Horizontal" />
             </DockPanel>
         </Border>

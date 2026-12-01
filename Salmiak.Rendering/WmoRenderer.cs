@@ -14,6 +14,9 @@ public sealed class WmoRenderer : IDisposable
     private readonly MpqManager _mpq;
     private TextureCache? _tex;
     private int _shader, _uMVP, _uModel, _uTex, _uHasVColor, _uAlphaTest, _uCamPos, _uFogColor, _uFogRange, _uAlpha, _uHighlight, _uLightTint;
+    // The world's own light: where the sun is, what the zone says its ambient and diffuse are, and
+    // how far the fog reaches. Plus the model's own light, which lights the groups the sun does not.
+    private int _uSunDir, _uAmbient, _uDiffuse, _uFogRate, _uModelAmbient, _uExteriorLit;
 
     private int _idShader, _uIdMVP, _uIdTex, _uIdColor;
     private int _fbo, _fboColor, _fboDepth, _fboW, _fboH;
@@ -25,6 +28,8 @@ public sealed class WmoRenderer : IDisposable
     {
         public int Vao, Vbo, Ebo;
         public bool HasVColor;
+        // The world's sun lights this group, instead of the model's own light.
+        public bool ExteriorLit;
         public (int Start, int Count, int TexId, bool AlphaTest)[] Batches = [];
     }
     private sealed class GpuWmo
@@ -328,6 +333,7 @@ public sealed class WmoRenderer : IDisposable
         GL.VertexAttribPointer(3, 4, VertexAttribPointerType.Float, false, stride, 8 * sizeof(float));
         GL.EnableVertexAttribArray(3);
         g.HasVColor = grp.HasVertexColors;
+        g.ExteriorLit = grp.ExteriorLit;
 
         g.Ebo = GL.GenBuffer();
         GL.BindBuffer(BufferTarget.ElementArrayBuffer, g.Ebo);
@@ -367,6 +373,12 @@ public sealed class WmoRenderer : IDisposable
         var fogColor = SceneEnv.HorizonColor;
         GL.Uniform3(_uFogColor, ref fogColor);
         GL.Uniform2(_uFogRange, SceneEnv.FogStart, SceneEnv.FogEnd);
+        GL.Uniform3(_uSunDir, ref Lighting.SunDir);
+        var zoneAmbient = SceneEnv.Ambient;
+        GL.Uniform3(_uAmbient, ref zoneAmbient);
+        var zoneDiffuse = SceneEnv.Diffuse;
+        GL.Uniform3(_uDiffuse, ref zoneDiffuse);
+        GL.Uniform1(_uFogRate, SceneEnv.FogRate);
         var tint = SceneEnv.LightTint; GL.Uniform3(_uLightTint, ref tint);
         GL.Uniform1(_uAlpha, 1f);
         GL.Uniform1(_uHighlight, Highlight ? 1 : 0);
@@ -374,6 +386,10 @@ public sealed class WmoRenderer : IDisposable
 
         foreach (var inst in _instances)
         {
+            // What lights this model: the sun and the zone's colours for the groups the world
+            // lights, the model's own MOHD light for the ones it does not.
+            var modelAmbient = (Vector3)inst.Wmo.Root.AmbientColor;
+            GL.Uniform3(_uModelAmbient, ref modelAmbient);
             var center = Vector3.TransformPosition(inst.Wmo.Center, inst.Transform);
             float scale = MathF.Max(inst.Transform.Row0.Xyz.Length,
                           MathF.Max(inst.Transform.Row1.Xyz.Length, inst.Transform.Row2.Xyz.Length));
@@ -388,6 +404,7 @@ public sealed class WmoRenderer : IDisposable
             foreach (var grp in inst.Wmo.Groups)
             {
                 GL.Uniform1(_uHasVColor, grp.HasVColor ? 1 : 0);
+                GL.Uniform1(_uExteriorLit, grp.ExteriorLit ? 1 : 0);
                 GL.BindVertexArray(grp.Vao);
                 foreach (var (start, count, texId, alphaTest) in grp.Batches)
                 {
@@ -434,26 +451,43 @@ public sealed class WmoRenderer : IDisposable
             uniform vec3 uCamPos;
             uniform vec3 uFogColor;
             uniform vec2 uFogRange;
+            uniform float uFogRate;
             uniform float uAlpha;
             uniform int uHighlight;
             uniform vec3 uLightTint;
+            // The way Noggit shades a model, which is the way its own light used to: the sun's
+            // half is the zone's diffuse times the way it leans to the sun, and the half that
+            // reaches everywhere is the zone's ambient kept between seventy and one hundred and
+            // ten percent of itself by the same lean. A model's vertex colour is added to
+            // whichever half lit it, and a group the world does not light - the inside of a
+            // building - gets its own MOHD colour instead of the zone's and no sun at all.
+            uniform vec3 uSunDir;
+            uniform vec3 uAmbient;
+            uniform vec3 uDiffuse;
+            uniform vec3 uModelAmbient;
+            uniform int uExteriorLit;
             out vec4 FragColor;
             void main() {
                 vec4 tex = texture(uTex, vUV);
                 if (uAlphaTest == 1 && tex.a < 0.5) discard;
-                vec3 rgb;
-                if (uHasVColor == 1) {
-                    rgb = tex.rgb * clamp(vColor.rgb * 2.0, 0.0, 1.0);
-                } else {
-                    vec3 sun = normalize(vec3(0.6, 1.0, 0.4));
-                    float l = 0.5 + 0.5 * max(dot(normalize(vNorm), sun), 0.0);
-                    rgb = tex.rgb * l;
-                }
-                rgb *= uLightTint;
-                if (uHighlight == 1) rgb = mix(rgb, vec3(0.35, 0.7, 1.0), 0.25);
+                vec3 n = normalize(vNorm);
+                float ndl = clamp(dot(n, uSunDir), 0.0, 1.0);
+                vec3 light = mix(uModelAmbient, uAmbient, float(uExteriorLit));
+                // Noggit keeps a group's own colour off the shade when it has none to give.
+                if (uHasVColor == 1)
+                    light += vColor.rgb;
+                vec3 lit = tex.rgb * (mix(light * 0.7, light * 1.1, 0.5 + 0.5 * ndl)
+                    + float(uExteriorLit) * uDiffuse * ndl);
+                lit = clamp(lit, 0.0, 1.0);
+                lit *= uLightTint;
+                if (uHighlight == 1) lit = mix(lit, vec3(0.35, 0.7, 1.0), 0.25);
+                //The same curved band the ground fogs by, so a model and the hill behind it fade
+                //at one rate rather than at two.
                 float dist = length(vWorld - uCamPos);
-                float fog = clamp((dist - uFogRange.x) / (uFogRange.y - uFogRange.x), 0.0, 1.0);
-                FragColor = vec4(mix(rgb, uFogColor, fog), uAlpha);
+                float span = max(uFogRange.y - uFogRange.x, 0.001);
+                float f1 = dist * (-(1.0 / span)) + uFogRange.y / span;
+                float fog = 1.0 - min(pow(max(f1, 0.0), uFogRate), 1.0);
+                FragColor = vec4(mix(lit, uFogColor, fog), uAlpha);
             }
             """;
 
@@ -473,6 +507,12 @@ public sealed class WmoRenderer : IDisposable
         _uAlpha = GL.GetUniformLocation(_shader, "uAlpha");
         _uHighlight = GL.GetUniformLocation(_shader, "uHighlight");
         _uLightTint = GL.GetUniformLocation(_shader, "uLightTint");
+        _uSunDir = GL.GetUniformLocation(_shader, "uSunDir");
+        _uAmbient = GL.GetUniformLocation(_shader, "uAmbient");
+        _uDiffuse = GL.GetUniformLocation(_shader, "uDiffuse");
+        _uFogRate = GL.GetUniformLocation(_shader, "uFogRate");
+        _uModelAmbient = GL.GetUniformLocation(_shader, "uModelAmbient");
+        _uExteriorLit = GL.GetUniformLocation(_shader, "uExteriorLit");
     }
 
     public byte[]? RenderThumbnail(string path, int size, float yawDeg = 0f)
@@ -514,6 +554,14 @@ public sealed class WmoRenderer : IDisposable
         GL.Uniform3(_uCamPos, ref eye);
         var fc = SceneEnv.HorizonColor; GL.Uniform3(_uFogColor, ref fc);
         GL.Uniform2(_uFogRange, 1e9f, 1e9f + 1f);
+        // A preview has no zone to ask for colours, so the model's own light does the shading and
+        // the sun, from straight above, only gives it shape.
+        var ownLight = (Vector3)wmo.Root.AmbientColor;
+        GL.Uniform3(_uSunDir, 0f, 1f, 0f);
+        GL.Uniform3(_uAmbient, ref ownLight);
+        GL.Uniform3(_uDiffuse, 1f, 1f, 1f);
+        GL.Uniform3(_uModelAmbient, ref ownLight);
+        GL.Uniform1(_uFogRate, 1f);
         GL.Uniform3(_uLightTint, 1f, 1f, 1f);
         GL.Uniform1(_uAlpha, 1f);
         GL.Uniform1(_uHighlight, 0);
@@ -521,6 +569,7 @@ public sealed class WmoRenderer : IDisposable
         foreach (var grp in wmo.Groups)
         {
             GL.Uniform1(_uHasVColor, grp.HasVColor ? 1 : 0);
+            GL.Uniform1(_uExteriorLit, grp.ExteriorLit ? 1 : 0);
             GL.BindVertexArray(grp.Vao);
             foreach (var (start, count, texId, alphaTest) in grp.Batches)
             {
@@ -576,6 +625,14 @@ public sealed class WmoRenderer : IDisposable
         var camPos = camera.Position; GL.Uniform3(_uCamPos, ref camPos);
         var fogColor = SceneEnv.HorizonColor; GL.Uniform3(_uFogColor, ref fogColor);
         GL.Uniform2(_uFogRange, SceneEnv.FogStart, SceneEnv.FogEnd);
+        GL.Uniform3(_uSunDir, ref Lighting.SunDir);
+        var zoneAmbient = SceneEnv.Ambient;
+        GL.Uniform3(_uAmbient, ref zoneAmbient);
+        var zoneDiffuse = SceneEnv.Diffuse;
+        GL.Uniform3(_uDiffuse, ref zoneDiffuse);
+        GL.Uniform1(_uFogRate, SceneEnv.FogRate);
+        var ownLight = (Vector3)wmo.Root.AmbientColor;
+        GL.Uniform3(_uModelAmbient, ref ownLight);
         var ptint = SceneEnv.LightTint; GL.Uniform3(_uLightTint, ref ptint);
         GL.Uniform1(_uAlpha, 0.5f);
         GL.Uniform1(_uHighlight, 0);
@@ -589,6 +646,7 @@ public sealed class WmoRenderer : IDisposable
         foreach (var grp in wmo.Groups)
         {
             GL.Uniform1(_uHasVColor, grp.HasVColor ? 1 : 0);
+            GL.Uniform1(_uExteriorLit, grp.ExteriorLit ? 1 : 0);
             GL.BindVertexArray(grp.Vao);
             foreach (var (start, count, texId, alphaTest) in grp.Batches)
             {

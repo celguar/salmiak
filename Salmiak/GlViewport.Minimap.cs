@@ -126,7 +126,7 @@ public sealed partial class GlViewport
         terr.SetVisible(editedAdts, _texCache);
         wmos.Load(editedAdts, _texCache);
 
-        float fogStart = SceneEnv.FogStart, fogEnd = SceneEnv.FogEnd;
+        float fogStart = SceneEnv.FogStart, fogEnd = SceneEnv.FogEnd, fogRate = SceneEnv.FogRate;
         var lightTint = SceneEnv.LightTint;
         SceneEnv.FogStart = 1e9f; SceneEnv.FogEnd = 1e9f + 1f;
         SceneEnv.LightTint = Vector3.One;
@@ -166,7 +166,7 @@ public sealed partial class GlViewport
             trsEdits.Add((tx, ty, stored));
         }
 
-        SceneEnv.FogStart = fogStart; SceneEnv.FogEnd = fogEnd;
+        SceneEnv.FogStart = fogStart; SceneEnv.FogEnd = fogEnd; SceneEnv.FogRate = fogRate;
         SceneEnv.LightTint = lightTint;
         if (cull) GL.Enable(EnableCap.CullFace);
         GL.BindFramebuffer(FramebufferTarget.Framebuffer, RenderTarget.Screen);

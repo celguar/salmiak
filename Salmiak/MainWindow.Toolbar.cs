@@ -20,6 +20,11 @@ public partial class MainWindow
     private static readonly System.Windows.Media.Brush ToolActive =
         new System.Windows.Media.SolidColorBrush(System.Windows.Media.Color.FromRgb(0x2e, 0x6c, 0xc4));
 
+    // The time-of-day slider and the hour it is set to live in the toolbar's DayPanel, which the
+    // markup declares empty: the slider itself is made here because the other sliders in this app
+    // are made here too, and making them anywhere else has never been tried.
+    private System.Windows.Controls.Slider? _daySlider;
+
     private void BuildToolbar()
     {
         var tools = new (GlViewport.Tool Tool, string Label, string Tip)[]
@@ -57,12 +62,59 @@ public partial class MainWindow
             ToolbarPanel.Children.Add(b);
         }
         HelpText.Text = HelpSheet;
+        WireDayControl();
         RefreshToolbar();
+    }
+
+    //The hour the scene is lit with sits on the toolbar rather than in a tool's sidebar: it is not
+    //a bake option and it belongs to whatever the window is showing, so it is never hidden the way
+    //the shadow sidebar is. Dragging it moves the sun and re-keys the zone's colour bands, and the
+    //line beside it says the hour back in the clock the day-night tracks use, because that is the
+    //one number that decides both.
+    private void WireDayControl()
+    {
+        if (DayPanel == null) return;
+        if (_daySlider == null)
+        {
+            _daySlider = new System.Windows.Controls.Slider
+            { Width = 120, Minimum = 0, Maximum = 24, Value = 12, Foreground = ToolActive,
+              ToolTip = "Time of day: the hour the sun leans at, and the hour the zone's own colours and fog are read at" };
+            DayPanel.Children.Add(_daySlider);
+            _daySlider.ValueChanged += (_, ev) =>
+            {
+                if (_viewport == null) return;
+                _viewport.DayHour = (float)ev.NewValue;
+                RefreshDayLight();
+            };
+        }
+        RefreshDayLight();
+    }
+
+    //Paints the hour the viewport is lit with back onto the toolbar, so the readout can never
+    //disagree with the sun and the zone colours the next frame will draw.
+    private void RefreshDayLight()
+    {
+        if (DayText == null) return;
+        float hour = _viewport?.DayHour ?? 12f;
+        DayText.Text = $"Light: {ClockLabel(hour)}";
+        if (_daySlider != null) _daySlider.Value = hour;
+    }
+
+    //The hour as the clock the day-night tracks key on: whole hours and minutes, wrapping at
+    //midnight, which is the unit the zone's colour bands key their frames on.
+    private static string ClockLabel(float hour)
+    {
+        int hh = (int)Math.Floor(hour) % 24;
+        if (hh < 0) hh += 24;
+        int mm = (int)Math.Round((hour - Math.Floor(hour)) * 60);
+        if (mm > 59) { mm = 0; hh = (hh + 1) % 24; }
+        return $"{hh}:{mm:00}";
     }
 
     private void RefreshToolbar()
     {
         if (_viewport == null || _toolButtons.Count == 0) return;
+        RefreshDayLight();
         //The shadow sidebar runs first: when it leaves, it hands the panel slot back to the map
         //panel, and the drawers below then re-decide whether they own that slot. The liquid sidebar
         //goes last so that, while it is the tool that is active, it wins the slot outright.

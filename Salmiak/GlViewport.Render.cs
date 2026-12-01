@@ -16,6 +16,16 @@ public sealed partial class GlViewport
 {
     private bool _wireframe;
 
+    // The hour of day the scene is lit with. The sun's direction comes from it alone, and the
+    // zone's colour bands key their frames on the same clock, so one number moves both.
+    [System.ComponentModel.DesignerSerializationVisibility(System.ComponentModel.DesignerSerializationVisibility.Hidden)]
+    public float DayHour { get; set; } = 12f;
+
+    // The zone's own light bands, read once from the client's DBCs and kept for as long as the
+    // window holds the same MPQ: they are asked for at the camera every frame, but parsed once.
+    private Salmiak.Core.Formats.ZoneLighting? _zoneLight;
+    private bool _zoneLightTried;
+
     private readonly Stopwatch _sw = Stopwatch.StartNew();
     private long _lastMs;
 
@@ -84,6 +94,51 @@ public sealed partial class GlViewport
         }
     }
 
+    // The light the whole scene is drawn with, settled before anything is drawn so the sky, the
+    // ground and the models all read the same hour and the same zone. The hour alone turns into the
+    // sun's direction, and the colours and fog come from the client's light bands sampled where the
+    // camera stands, which is what the client does at the player and Noggit does at the cursor:
+    // walking into another light zone changes the colours without touching a single setting.
+    private void UpdateWorldLight()
+    {
+        Lighting.SetDayHour(DayHour);
+
+        // Only the two whole continents carry the light bands, so a park or a dungeon keeps the
+        // plain midday light instead.
+        int continent = ContinentOf(_mapName);
+        if (continent < 0 || _mpq == null)
+        {
+            Lighting.ApplyDefault();
+            return;
+        }
+
+        if (_zoneLightTried)
+        {
+            if (_zoneLight == null)
+            {
+                Lighting.ApplyDefault();
+                return;
+            }
+        }
+        else
+        {
+            // The bands never move while the window holds the same MPQ, so they are read once and
+            // kept; only the frame the hour asks for changes from here on.
+            _zoneLightTried = true;
+            var mpq = _mpq;
+            try { _zoneLight = Salmiak.Core.Formats.ZoneLighting.Load(p => mpq.OpenFile(p)); }
+            catch { _zoneLight = null; }
+            if (_zoneLight == null)
+            {
+                Lighting.ApplyDefault();
+                return;
+            }
+        }
+
+        var cam = _camera.Position;
+        Lighting.ApplyZone(_zoneLight.SampleAt(continent, cam.X, cam.Z, Lighting.DayKey));
+    }
+
     private void RenderFrame()
     {
         if (!IsHandleCreated) return;
@@ -122,6 +177,13 @@ public sealed partial class GlViewport
         if (_doodads != null) { _doodads.Highlight = DoodadMode; _doodads.AnimateDoodads = DoodadAnimation; }
         if (_wmos != null) _wmos.Highlight = WmoMode;
         if (_terrain != null) { _terrain.HighlightLiquids = LiquidMode; _terrain.HighlightShadows = ShadowHighlight; }
+
+        //The scene's light follows the hour of day and the zone the camera stands in, which is how
+        //the client and Noggit keep it: one sun whose direction only the hour sets, colours and fog
+        //read from the Light.dbc bands at the place looked at. Asking per frame is what makes the
+        //colours change as the camera walks from one light zone into the next.
+        UpdateWorldLight();
+
         _sky?.Render(_camera, aspect);
         if (_terrain != null) _terrain.IsolateLayerIndex = (TextureMode && IsolateLayer) ? PaintLayer : -1;
         _terrain?.Render(_camera, aspect);

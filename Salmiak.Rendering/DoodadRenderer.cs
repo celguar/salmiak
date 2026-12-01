@@ -16,6 +16,8 @@ public sealed class DoodadRenderer : IDisposable
     private readonly MpqManager _mpq;
     private TextureCache? _tex;
     private int _shader, _uMVP, _uModel, _uTex, _uCamPos, _uFogColor, _uFogRange, _uAlpha, _uHighlight, _uLightTint;
+    // The world's own light, which the doodads are shaded with the same way the ground is.
+    private int _uSunDir, _uAmbient, _uDiffuse, _uFogRate;
 
     // Texture animation: a model's texture units can offset, rotate and scale their uv
     // coordinates over time, which is what makes waterfall and torch-flame doodads move. The
@@ -738,6 +740,12 @@ public sealed class DoodadRenderer : IDisposable
         var fogColor = SceneEnv.HorizonColor;
         GL.Uniform3(_uFogColor, ref fogColor);
         GL.Uniform2(_uFogRange, SceneEnv.FogStart, SceneEnv.FogEnd);
+        GL.Uniform3(_uSunDir, ref Lighting.SunDir);
+        var zoneAmbient = SceneEnv.Ambient;
+        GL.Uniform3(_uAmbient, ref zoneAmbient);
+        var zoneDiffuse = SceneEnv.Diffuse;
+        GL.Uniform3(_uDiffuse, ref zoneDiffuse);
+        GL.Uniform1(_uFogRate, SceneEnv.FogRate);
         var tint = SceneEnv.LightTint; GL.Uniform3(_uLightTint, ref tint);
         GL.Uniform1(_uAlpha, 1f);
         GL.ActiveTexture(TextureUnit.Texture0);
@@ -1057,6 +1065,12 @@ public sealed class DoodadRenderer : IDisposable
         var camPos = camera.Position; GL.Uniform3(_uCamPos, ref camPos);
         var fogColor = SceneEnv.HorizonColor; GL.Uniform3(_uFogColor, ref fogColor);
         GL.Uniform2(_uFogRange, SceneEnv.FogStart, SceneEnv.FogEnd);
+        GL.Uniform3(_uSunDir, ref Lighting.SunDir);
+        var zoneAmbient = SceneEnv.Ambient;
+        GL.Uniform3(_uAmbient, ref zoneAmbient);
+        var zoneDiffuse = SceneEnv.Diffuse;
+        GL.Uniform3(_uDiffuse, ref zoneDiffuse);
+        GL.Uniform1(_uFogRate, SceneEnv.FogRate);
         var ptint = SceneEnv.LightTint; GL.Uniform3(_uLightTint, ref ptint);
         GL.Uniform1(_uAlpha, 0.5f);
         GL.Uniform1(_uHighlight, 0);
@@ -1206,6 +1220,12 @@ public sealed class DoodadRenderer : IDisposable
         GL.Uniform3(_uCamPos, ref eye);
         var fc = SceneEnv.HorizonColor; GL.Uniform3(_uFogColor, ref fc);
         GL.Uniform2(_uFogRange, 1e9f, 1e9f + 1f);
+        // A preview stands on no zone, so it keeps a plain daylight of its own: the sun the hour
+        // the scene is lit with, and a mid-grey ambient in place of the zone's.
+        GL.Uniform3(_uSunDir, ref Lighting.SunDir);
+        GL.Uniform3(_uAmbient, 0.498f, 0.498f, 0.498f);
+        GL.Uniform3(_uDiffuse, 1f, 1f, 1f);
+        GL.Uniform1(_uFogRate, 1f);
         GL.Uniform3(_uLightTint, 1f, 1f, 1f);
         GL.Uniform1(_uAlpha, 1f);
         GL.Uniform1(_uHighlight, 0);
@@ -1346,6 +1366,7 @@ public sealed class DoodadRenderer : IDisposable
         _boneLocationsId = NewBoneLocations();
     }
 
+
     private void CreateShader()
     {
         const string vert = """
@@ -1408,17 +1429,24 @@ public sealed class DoodadRenderer : IDisposable
             uniform float uAlpha;
             uniform int uHighlight;
             uniform vec3 uLightTint;
+            // The same shading the ground and the instanced models keep, so a posed model is lit
+            // exactly like the doodad standing where it stands.
+            uniform vec3 uSunDir;
+            uniform vec3 uAmbient;
+            uniform vec3 uDiffuse;
+            uniform float uFogRate;
             out vec4 FragColor;
             void main() {
                 vec4 tex = texture(uTex, vUV);
                 if (tex.a < 0.5) discard;
-                vec3 sun = normalize(vec3(0.6, 1.0, 0.4));
-                float l = 0.45 + 0.55 * max(dot(normalize(vNorm), sun), 0.0);
-                vec3 rgb = tex.rgb * l * uLightTint;
+                float ndl = clamp(dot(normalize(vNorm), uSunDir), 0.0, 1.0);
+                vec3 light = mix(uAmbient * 0.699999988, uAmbient * 1.10000002, 0.5 + (0.5 * ndl));
+                vec3 rgb = clamp(tex.rgb * (light + uDiffuse * ndl), 0.0, 1.0) * uLightTint;
                 if (uHighlight == 1) rgb = mix(rgb, vec3(1.0, 0.9, 0.35), 0.25);
                 else if (uHighlight == 2) rgb = mix(rgb, vec3(0.25, 1.0, 0.55), 0.55);
                 float dist = length(vWorld - uCamPos);
-                float fog = clamp((dist - uFogRange.x) / (uFogRange.y - uFogRange.x), 0.0, 1.0);
+                float span = max(uFogRange.y - uFogRange.x, 0.001);
+                float fog = 1.0 - min(pow(max(dist * (-(1.0 / span)) + uFogRange.y / span, 0.0), max(uFogRate, 1.0)), 1.0);
                 FragColor = vec4(mix(rgb, uFogColor, fog), uAlpha);
             }
             """;
@@ -1437,6 +1465,10 @@ public sealed class DoodadRenderer : IDisposable
         _uAlpha = GL.GetUniformLocation(_shader, "uAlpha");
         _uHighlight = GL.GetUniformLocation(_shader, "uHighlight");
         _uLightTint = GL.GetUniformLocation(_shader, "uLightTint");
+        _uSunDir = GL.GetUniformLocation(_shader, "uSunDir");
+        _uAmbient = GL.GetUniformLocation(_shader, "uAmbient");
+        _uDiffuse = GL.GetUniformLocation(_shader, "uDiffuse");
+        _uFogRate = GL.GetUniformLocation(_shader, "uFogRate");
         var (boneAt, boneStride) = BoneArrayLocation(_shader);
         _uBones = boneAt;
         _boneStrideMain = boneStride;

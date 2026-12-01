@@ -137,10 +137,15 @@ public sealed class ZoneLighting
         return (v & 0xFF000000u) | (b2 << 16) | (b1 << 8) | b0;
     }
 
-    public readonly record struct Sampled(Vector3 Ambient, Vector3 SkyTop, Vector3 FogColor, float FogEndYards);
+    public readonly record struct Sampled(
+        Vector3 Ambient, Vector3 Diffuse, Vector3 SkyTop, Vector3 FogColor,
+        float FogEndYards, float FogMultiplier);
 
     private const float MapHalf = 32f * TileSize;
 
+    // The colours and fog a spot is lit with, at one time of day in the 0..2880 half-minute unit
+    // the bands key on. The map's whole-map light lights everything and the light zone that reaches
+    // the spot is mixed over it by how far inside that zone's falloff the spot sits.
     public Sampled SampleAt(int continent, float glX, float glZ, float time)
     {
         float lx = 36f * (glX + MapHalf), lz = 36f * (glZ + MapHalf);
@@ -163,10 +168,15 @@ public sealed class ZoneLighting
         if (zoneParam == 0) zoneParam = defParam;
 
         Vector3 amb = Vector3.Lerp(IntBandColor(defParam, 2, time), IntBandColor(zoneParam, 2, time), bestW);
+        Vector3 dif = Vector3.Lerp(IntBandColor(defParam, 1, time), IntBandColor(zoneParam, 1, time), bestW);
         Vector3 top = Vector3.Lerp(IntBandColor(defParam, 3, time), IntBandColor(zoneParam, 3, time), bestW);
         Vector3 fog = Vector3.Lerp(IntBandColor(defParam, 8, time), IntBandColor(zoneParam, 8, time), bestW);
         float fogD = Lerp(FloatBandValue(defParam, 1, time), FloatBandValue(zoneParam, 1, time), bestW) / 36f;
-        return new Sampled(amb, top, fog, Math.Clamp(fogD, 150f, 5000f));
+        // The fog's start is a fraction of its end, and a band that is missing or reads zero means
+        // the zone did not set one, which is Noggit's own tenth.
+        float mult = Lerp(TryFloatBand(defParam, 2, time, 0f), TryFloatBand(zoneParam, 2, time, 0f), bestW);
+        if (mult <= 0f) mult = 0.1f;
+        return new Sampled(amb, dif, top, fog, Math.Clamp(fogD, 150f, 5000f), mult);
     }
 
     private Vector3 IntBandColor(uint param, int band, float time)
@@ -188,12 +198,16 @@ public sealed class ZoneLighting
         return Color(IntBand.GetU(idx, 18 + (int)num - 1));
     }
 
-    private float FloatBandValue(uint param, int band, float time)
+    private float FloatBandValue(uint param, int band, float time) => TryFloatBand(param, band, time, 1000f);
+
+    // One band's value at one time, or the passed stand-in when the zone never set that band.
+    // Light.dbc keys its frames in half-minutes, the same 0..2880 unit its colours use.
+    private float TryFloatBand(uint param, int band, float time, float missing)
     {
         if (param == 0 || !_floatById.TryGetValue((param - 1) * FloatBandsPerParam + (uint)band, out int idx))
-            return 1000f;
+            return missing;
         uint num = FloatBand.GetU(idx, 1);
-        if (num == 0) return 1000f;
+        if (num == 0) return missing;
         if (time <= FloatBand.GetU(idx, 2)) return FloatBand.GetF(idx, 18);
         for (int k = 1; k < (int)num && k < 16; k++)
         {

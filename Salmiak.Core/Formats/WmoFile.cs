@@ -11,6 +11,10 @@ public static class WmoFile
     public sealed class Root
     {
         public int GroupCount;
+        // The model's own light: MOHD carries one colour that groups which are not lit by the
+        // world are shaded with. Noggit reads the four bytes as r,g,b,a in file order, not the
+        // 0xAARRGGBB order the model's vertex colours use, and keeps them as 0..1.
+        public Vector3 AmbientColor = new(0.5f, 0.5f, 0.5f);
         public List<string> MaterialTextures = new();
         public List<uint> MaterialBlend = new();
         public List<InteriorDoodad> Doodads = new();
@@ -33,6 +37,10 @@ public static class WmoFile
         public uint[] Indices = [];
         public List<Batch> Batches = new();
         public bool HasVertexColors;
+        // Whether the world's sun and the zone's colours light this group, rather than the model's
+        // own MOHD light. The group's flag word sits 8 bytes into its header, and both its exterior
+        // bits mean the same thing to the renderer: either one lights the group with the zone.
+        public bool ExteriorLit;
     }
 
     public const int GroupVertexStride = 12;
@@ -74,6 +82,16 @@ public static class WmoFile
                 case "MOHD":
                     r.ReadUInt32();
                     root.GroupCount = (int)r.ReadUInt32();
+                    // The colour sits after the model's seven counts, its bytes in r,g,b,a order.
+                    if (size >= 32)
+                    {
+                        stream.Position = start + 28;
+                        uint ambient = r.ReadUInt32();
+                        root.AmbientColor = new(
+                            (ambient & 0xFF) / 255f,
+                            ((ambient >> 8) & 0xFF) / 255f,
+                            ((ambient >> 16) & 0xFF) / 255f);
+                    }
                     break;
 
                 case "MOTX":
@@ -149,6 +167,7 @@ public static class WmoFile
         ushort[] vi = [];
         byte[] cv = [];
         var batches = new List<(int start, int count, int material)>();
+        bool exteriorLit = false;
 
         stream.Position = 0;
         while (stream.Position < stream.Length - 8)
@@ -168,6 +187,12 @@ public static class WmoFile
                 long groupEnd = start + (long)size;
                 if (groupEnd < stream.Length - 8)
                     groupEnd = stream.Length;
+
+                if (size >= 12)
+                {
+                    stream.Position = start + 8;
+                    exteriorLit = (r.ReadUInt32() & (0x8 | 0x40)) != 0;
+                }
 
                 stream.Position = start + 68;
                 while (stream.Position < groupEnd - 8)
@@ -239,7 +264,7 @@ public static class WmoFile
         var indices = new uint[vi.Length];
         for (int i = 0; i < vi.Length; i++) indices[i] = vi[i];
 
-        var g = new Group { Vertices = verts, Indices = indices, HasVertexColors = hasCv };
+        var g = new Group { Vertices = verts, Indices = indices, HasVertexColors = hasCv, ExteriorLit = exteriorLit };
         foreach (var (s, c, mat) in batches)
         {
             string tex = mat >= 0 && mat < root.MaterialTextures.Count ? root.MaterialTextures[mat] : "";

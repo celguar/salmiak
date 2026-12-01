@@ -281,6 +281,9 @@ public sealed partial class GlViewport : GLWpfControl, IDisposable
     public void SetMpq(MpqManager mpq)
     {
         _mpq = mpq;
+        //The light bands belong to the archives, so a new set means reading them again.
+        _zoneLight = null;
+        _zoneLightTried = false;
         if (IsHandleCreated)
         {
             _texCache?.Dispose();

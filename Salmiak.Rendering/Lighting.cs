@@ -1,0 +1,106 @@
+using System;
+using OpenTK.Mathematics;
+using Salmiak.Core.Formats;
+
+namespace Salmiak.Rendering;
+
+// The world's own light, in the shape the game and Noggit draw it with: one sun, a direction that
+// depends only on the time of day, and colours that come from the zone's Light.dbc. The renderer
+// shaders then keep the shading form those two use, with these values as its uniforms.
+//
+// The direction is read straight off the client: DayNight::SetDirection keeps the sun's azimuth at
+// the one constant 3.926991 radians for the whole day and lerps its elevation between two values
+// over the four quarters of a day, and World.cpp hands the resulting m_light1.m_dir to the light.
+// That direction is the way the light travels, and Noggit's shaders turn it into the way to the sun
+// by negating it, so the vector stored below is already the way to the sun, in this GL space.
+public static class Lighting
+{
+    // A day is 2880 of these, half a minute each from midnight to midnight, which is the unit the
+    // Light.dbc colour bands key their frames on.
+    public static float DayKey = 1440f;
+    public static float DayHour => DayKey / 120f;
+
+    // The direction to the sun, in GL space. Noon sits at the day's high elevation and points the
+    // same way the shadow bake's validated sun did, and the low-elevation pair it passes through is
+    // the direction a bake of preset 42/63 bakes against.
+    public static Vector3 SunDir = new(-0.5647f, 0.6018f, -0.5647f);
+
+    // The zone's two light colours live on SceneEnv, which is what the renderers read: ambient is
+    // what a surface facing away from the sun is lit by, diffuse is what the sun itself adds. Both
+    // belong to the zone sampled at the place looked at.
+
+    // Noggit's fog far clip: 791.666687 for vanilla zones, 1583.333374 for wrath/tbc ones. The
+    // curve exponent below is read off this, so a zone whose fog range reaches past it gets the
+    // gentlest curve instead of a steep one.
+    public static float FogFarClip = 791.666687f;
+
+    // The day's elevation table, in radians: the high and the low value, twice, for the day's four
+    // quarters. The client keeps the azimuth as the one constant its table is read against.
+    private static readonly float[] Phi = { 2.2165682f, 1.9198623f, 2.2165682f, 1.9198623f };
+    private static readonly float Azimuth = 3.926991f;
+
+    // Setting the hour moves the sun and re-keys the colour bands, which are looked up at the
+    // camera on the next frame.
+    public static void SetDayHour(float hour)
+    {
+        hour = hour % 24f;
+        if (hour < 0f) hour += 24f;
+        DayKey = hour * 120f;
+
+        var progress = hour / 24f;
+        var quarter = (int)(progress / 0.25f);
+        if (quarter > 3) quarter = 3;
+        var rise = progress / 0.25f - quarter;
+        var elev = Phi[quarter] + (Phi[(quarter + 1) & 3] - Phi[quarter]) * rise;
+
+        // The client's travel direction is (cosAz·sinEl, sinAz·sinEl, cosEl); negated and turned
+        // into this GL space, that is the vector below.
+        var sinElev = MathF.Sin(elev);
+        SunDir = new(sinElev * MathF.Cos(Azimuth), -MathF.Cos(elev), sinElev * MathF.Sin(Azimuth));
+    }
+
+    // The zone's colours and fog, as sampled at the camera. Noggit keeps fog as a curve over the
+    // zone's own start and end rather than a straight ramp, and its exponent comes from how much of
+    // the fog far clip the range takes up.
+    public static void ApplyZone(ZoneLighting.Sampled sky)
+    {
+        // The bands come from the file formats, which keep their own numbers; the scene keeps the
+        // ones the shaders are handed, so the colours are turned over here.
+        SceneEnv.Ambient = (Vector3) sky.Ambient;
+        SceneEnv.Diffuse = (Vector3) sky.Diffuse;
+        SceneEnv.HorizonColor = (Vector3) sky.FogColor;
+        SceneEnv.ZenithColor = (Vector3) sky.SkyTop;
+        EditorFogBand(sky.FogEndYards, sky.FogMultiplier);
+    }
+
+    // The fog band the scene draws with, from the zone's own distance and multiplier. The client
+    // fogs from wherever its multiplier puts the near end, which is right at the controls but
+    // drowns the map an editor reads, so the far end stays the zone's own and the near end is
+    // pushed out to how much of the view the editor wants clear: the zone's fog colour and its
+    // distance still carry the zone, and a zone whose fog reaches farther than the editor's own
+    // band still loses its horizon that far out.
+    private static void EditorFogBand(float zoneEnd, float multiplier)
+    {
+        var end = Math.Max(zoneEnd, EditorFogEnd);
+        var start = Math.Max(end * (multiplier <= 0f ? 0.1f : multiplier), end - EditorClearReach);
+        SceneEnv.FogStart = start;
+        SceneEnv.FogEnd = end;
+        var range = end - start;
+        SceneEnv.FogRate = range <= FogFarClip ? (1f - range / FogFarClip) * 5.5f + 1.5f : 1.5f;
+    }
+
+    // How far the editor keeps the view clear, and the far end its own band fades to when the zone
+    // does not reach that far: the numbers the editor used before the zone's fog was read at all.
+    private static readonly float EditorClearReach = 650f;
+    private static readonly float EditorFogEnd = 1350f;
+
+    // No zone data to read, so the scene keeps a plain daylight of its own: the client's own default
+    // vertex colour is 0x7f7f7f per channel, which is the mid-grey ambient that shading stands in
+    // for when a zone's Light.dbc cannot be read, and the fog falls back to the editor's own band.
+    public static void ApplyDefault()
+    {
+        SceneEnv.Ambient = new(0.498f, 0.498f, 0.498f);
+        SceneEnv.Diffuse = new(1f, 1f, 1f);
+        EditorFogBand(0f, 0f);
+    }
+}
