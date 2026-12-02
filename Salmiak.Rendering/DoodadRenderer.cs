@@ -1220,9 +1220,11 @@ public sealed class DoodadRenderer : IDisposable
         GL.Uniform3(_uCamPos, ref eye);
         var fc = SceneEnv.HorizonColor; GL.Uniform3(_uFogColor, ref fc);
         GL.Uniform2(_uFogRange, 1e9f, 1e9f + 1f);
-        // A preview stands on no zone, so it keeps a plain daylight of its own: the sun the hour
-        // the scene is lit with, and a mid-grey ambient in place of the zone's.
-        GL.Uniform3(_uSunDir, ref Lighting.SunDir);
+        // A preview stands on no zone, so it keeps a plain daylight of its own: a mid-grey ambient
+        // in place of the zone's, and the sun of the hour the scene is lit with, asked for in the
+        // model's own space because this drawing keeps the model with no axis fix in front of it.
+        var sun = Lighting.SunDirModel;
+        GL.Uniform3(_uSunDir, ref sun);
         GL.Uniform3(_uAmbient, 0.498f, 0.498f, 0.498f);
         GL.Uniform3(_uDiffuse, 1f, 1f, 1f);
         GL.Uniform1(_uFogRate, 1f);

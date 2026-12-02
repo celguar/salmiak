@@ -25,6 +25,14 @@ public static class Lighting
     // the direction a bake of preset 42/63 bakes against.
     public static Vector3 SunDir = new(-0.5647f, 0.6018f, -0.5647f);
 
+    // The same sun in a model's own space, which stands with its up along Z while the scene's up
+    // is Y: the renderers turn a model into the scene with an axis fix, and a drawing that shows a
+    // model whole and on its own - a drawer's thumbnail - keeps the model as it came off the file
+    // with no axis fix in front of it, so it has to have the sun turned the same way round. Asked
+    // for in the scene's space instead, the sun comes in sideways and leaves roofs, and every wall
+    // that faces away from it, on the ambient half alone.
+    public static Vector3 SunDirModel => new(SunDir.X, -SunDir.Z, SunDir.Y);
+
     // The zone's two light colours live on SceneEnv, which is what the renderers read: ambient is
     // what a surface facing away from the sun is lit by, diffuse is what the sun itself adds. Both
     // belong to the zone sampled at the place looked at.

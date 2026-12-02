@@ -632,11 +632,14 @@ public sealed class WmoRenderer : IDisposable
         GL.Uniform3(_uCamPos, ref eye);
         var fc = SceneEnv.HorizonColor; GL.Uniform3(_uFogColor, ref fc);
         GL.Uniform2(_uFogRange, 1e9f, 1e9f + 1f);
-        // A preview has no zone to ask for colours, so the model's own light does the shading and
-        // the sun, from straight above, only gives it shape.
+        // A preview stands on no zone, so it keeps a plain daylight of its own, the same one a zone
+        // with nothing to read gives: a mid-grey ambient for the zone, the hour's sun - asked for in
+        // the model's own space, since this drawing keeps the model with no axis fix in front of it
+        // - and the model's own MOHD light for the groups the world's sun does not light.
         var ownLight = (Vector3)wmo.Root.AmbientColor;
-        GL.Uniform3(_uSunDir, 0f, 1f, 0f);
-        GL.Uniform3(_uAmbient, ref ownLight);
+        var sun = Lighting.SunDirModel;
+        GL.Uniform3(_uSunDir, ref sun);
+        GL.Uniform3(_uAmbient, 0.498f, 0.498f, 0.498f);
         GL.Uniform3(_uDiffuse, 1f, 1f, 1f);
         GL.Uniform3(_uModelAmbient, ref ownLight);
         GL.Uniform1(_uFogRate, 1f);
