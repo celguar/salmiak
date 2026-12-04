@@ -54,7 +54,7 @@ public sealed partial class GlViewport
     private int _accWaitChunks, _accWaitBatches, _accWaitModels, _accWaitTiles;
     private int _accWaitPixels, _accWaitAsked;
     private string _phaseText = "";
-    private bool _reportPhase;
+    private bool _reportPhaseView;
     //Reads the frame's phases apart: it answers "what came since the last asking", which is why it is
     //asked at each door of the frame and nothing else asks from it. It is born with the first frame,
     //so the first answer is a real one and not the time the window had been open.
@@ -121,12 +121,13 @@ public sealed partial class GlViewport
             //settling: an idle window that is only drawing has nothing to say about it, and the log
             //would otherwise fill itself every second of every visit.
             SetPhaseText();
-            if (_reportPhase) Notify?.Invoke($"Frame work: {_phaseText}");
+            if (_reportPhaseView) Notify?.Invoke($"Frame work: {_phaseText}");
             _accOtherMs = _accStreamMs = _accUploadMs = _accDrawMs = 0d;
             _accWaitChunks = _accWaitBatches = _accWaitModels = _accWaitTiles = 0;
             _accWaitPixels = _accWaitAsked = 0;
             _accFrames = 0;
-            _reportPhase = false;
+            // Only report if enabled, and sync the view setting with the internal state
+            _reportPhaseView = false;
         }
     }
 
@@ -385,7 +386,7 @@ public sealed partial class GlViewport
         _accWaitTiles = Math.Max(_accWaitTiles, tiles);
         _accWaitPixels = Math.Max(_accWaitPixels, pixels);
         _accWaitAsked = Math.Max(_accWaitAsked, asked);
-        if (_chunksLeft > 0 || _batchesLeft > 0 || models > 0 || tiles > 0 || pixels > 0 || asked > 0) _reportPhase = true;
+        //if (_chunksLeft > 0 || _batchesLeft > 0 || models > 0 || tiles > 0 || pixels > 0 || asked > 0) _reportPhaseView = true;
         _accFrames++;
     }
 
@@ -393,11 +394,14 @@ public sealed partial class GlViewport
     //each door, and the worst number of things still settling inside that second.
     private void SetPhaseText()
     {
-        if (_accFrames == 0) { _phaseText = ""; return; }
-        double n = _accFrames;
-        _phaseText =
-            $"other {_accOtherMs / n:F1} · stream {_accStreamMs / n:F1} · upload {_accUploadMs / n:F1} · draw {_accDrawMs / n:F1} ms" +
-            $" · waiting {_accWaitChunks} chunks, {_accWaitBatches} batches, {_accWaitModels} models, {_accWaitTiles} tiles" +
-            $" · loader {_accWaitPixels} decoded, {_accWaitAsked} asked";
+        if (_reportPhaseView)
+        {
+            if (_accFrames == 0) { _phaseText = ""; return; }
+            double n = _accFrames;
+            _phaseText =
+                $"other {_accOtherMs / n:F1} · stream {_accStreamMs / n:F1} · upload {_accUploadMs / n:F1} · draw {_accDrawMs / n:F1} ms" +
+                $" · waiting {_accWaitChunks} chunks, {_accWaitBatches} batches, {_accWaitModels} models, {_accWaitTiles} tiles" +
+                $" · loader {_accWaitPixels} decoded, {_accWaitAsked} asked";
+        }
     }
 }

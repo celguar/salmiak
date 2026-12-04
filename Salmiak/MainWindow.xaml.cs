@@ -67,6 +67,11 @@ public partial class MainWindow : Window
         _viewport.FlightPathsChanged += on => Dispatcher.Invoke(() => FlightPathsMenu.IsChecked = on);
         _viewport.Notify += msg => Dispatcher.Invoke(() => Say(msg));
         _viewport.OpenGeneratePicker += () => Dispatcher.BeginInvoke(ShowGeneratePicker);
+
+        // Wire up the loading stats checkbox
+        LoadingStatsMenu.IsChecked = false; // Default: off (hidden)
+        _viewport.ReportPhase = false;
+
         _viewport.OpenAreaPicker += () => Dispatcher.BeginInvoke(ShowAreaIdPicker);
         _viewport.OpenRoadPicker += () => Dispatcher.BeginInvoke(ShowRoadPicker);
         _viewport.OpenAutoPaintPicker += () => Dispatcher.BeginInvoke(ShowAutoPaintPicker);
@@ -152,6 +157,11 @@ public partial class MainWindow : Window
         if (hud.Help.Length > 0) HudHelp.Text = hud.Help;
 
         HudStats.Text = hud.Stats;
+    }
+
+    private void LoadingStats_Click(object? sender, RoutedEventArgs e)
+    {
+        _viewport.ReportPhase = LoadingStatsMenu.IsChecked;
     }
 
     private Action? _drawerRefresh;

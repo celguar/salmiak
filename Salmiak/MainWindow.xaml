@@ -36,6 +36,10 @@
                 <Separator />
                 <MenuItem Header="Add _Tile at Camera" Click="AddTile_Click" Foreground="Black"
                           ToolTip="Add a blank tile at the camera position to extend the map." />
+                <Separator />
+                <MenuItem x:Name="LoadingStatsMenu" Header="_Show Loading Stats" IsCheckable="True"
+                          Click="LoadingStats_Click" Foreground="Black"
+                          ToolTip="Toggle visibility of frame work loading statistics display." />
             </MenuItem>
             <MenuItem Header="_Project" Foreground="White">
                 <MenuItem Header="_Save Edits..." Click="SaveEdits_Click" Foreground="Black" />

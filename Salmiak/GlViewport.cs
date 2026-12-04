@@ -311,6 +311,16 @@ public sealed partial class GlViewport : GLWpfControl, IDisposable
         set { _wmoDist = value; if (_wmos != null) _wmos.RenderDistance = value; }
     }
 
+    /// <summary>
+    /// Enables/disables the display of frame work loading statistics in the status line.
+    /// Default is false (hidden). Shows chunk counts, amounts when pending work exists.
+    /// </summary>
+    public bool ReportPhase
+    {
+        get => _reportPhaseView;
+        set => _reportPhaseView = value;
+    }
+
     public List<(uint Horde, uint Alliance, string Sample, int Count)> FlightMountOptions() =>
         _flightData?.MountPairs ?? new List<(uint, uint, string, int)>();
 
