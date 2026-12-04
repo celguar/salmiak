@@ -3148,7 +3148,22 @@ public sealed partial class GlViewport
         if (!any) return null;
 
         var liq = new LiquidLayer { Type = _riverWaterType, MinHeight = lo, MaxHeight = hi };
-        for (int i = 0; i < 81; i++) liq.Heights[i] = levels[i];
+        // The client's own depth byte is the surface over the ground in eighths of a yard, so the
+        // carved river fills it from the bed it just cut: shallow at the banks, deep in the run.
+        // A liquid whose kind carries texture coordinates instead - lava, slime - keeps the grid
+        // uv it starts on, since its channel bytes hold the pair rather than a depth.
+        const float ChannelUnits = 255f / 8f;
+        for (int row = 0; row < 9; row++)
+        for (int col = 0; col < 9; col++)
+        {
+            int i = row * 9 + col;
+            liq.Heights[i] = levels[i];
+            if (LiquidLayer.KindOf(_riverWaterType) < 2)
+            {
+                float ground = chunk.Position.Z + chunk.Heights[row * 17 + col];
+                liq.Depth[i] = Math.Clamp((levels[i] - ground) / ChannelUnits, 0f, 1f);
+            }
+        }
         for (int i = 0; i < 64; i++) liq.Render[i] = render[i];
         return liq;
     }

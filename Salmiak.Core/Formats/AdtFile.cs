@@ -363,10 +363,20 @@ public sealed class AdtFile
                     MinHeight = reader.ReadSingle(),
                     MaxHeight = reader.ReadSingle(),
                 };
+                // What a vertex's four leading bytes carry depends on the kind of liquid it is, so the
+                // kind is worked out before the vertices are read: depth for lake and sea, a pair of
+                // texture coordinates for lava and slime (MapHeaders.h's mclq_vertex).
+                bool uvChannels = LiquidLayer.KindOf(liquid.Type) >= 2;
                 for (int i = 0; i < 9 * 9; i++)
                 {
-                    reader.ReadUInt32();
+                    var channel = reader.ReadUInt32();
                     liquid.Heights[i] = reader.ReadSingle();
+                    if (uvChannels)
+                    {
+                        liquid.UvU[i] = (channel & 0xFFFF) / 255f;
+                        liquid.UvV[i] = (channel >> 16) / 255f;
+                    }
+                    else liquid.Depth[i] = (channel & 0xFF) / 255f;
                 }
                 for (int i = 0; i < 8 * 8; i++)
                     liquid.Render[i] = (reader.ReadByte() & 0x0F) != 0x0F;
@@ -450,7 +460,13 @@ public sealed class AdtFile
         if (a is null || b is null) return a is null && b is null;
         if (a.Type != b.Type || a.MinHeight != b.MinHeight || a.MaxHeight != b.MaxHeight) return false;
         for (int i = 0; i < a.Heights.Length; i++)
+        {
             if (a.Heights[i] != b.Heights[i]) return false;
+            // The channel bytes are part of the liquid too: an editor that kept the surface where it
+            // was but deepened it or slid its frames is a different liquid, and the fast path that
+            // keeps the tile's original MCLQ would drop that edit.
+            if (a.Depth[i] != b.Depth[i] || a.UvU[i] != b.UvU[i] || a.UvV[i] != b.UvV[i]) return false;
+        }
         for (int i = 0; i < a.Render.Length; i++)
             if (a.Render[i] != b.Render[i]) return false;
         return true;
@@ -586,6 +602,56 @@ public sealed class LiquidLayer
     public float MaxHeight { get; init; }
     public float[] Heights { get; } = new float[9 * 9];
     public bool[] Render { get; } = new bool[8 * 8];
+
+    // Which kind of surface a liquid id is shaded as, which is the Type column of the game's own
+    // LiquidType table rather than the id the MCNK flags and the MCLQ tiles hand out: lake water 1,
+    // sea 2, lava 3, slime 4 and the green lava variant at 15, which shares the ordinary lava's
+    // frames and shading. The kind is what picks the set of frames to sample and the pair of colour
+    // bands to mix by, and it says what a vertex's four channel bytes carry: the depth byte for
+    // water and sea, the pair of texture coordinates for lava and slime (MapHeaders.h's mclq_vertex,
+    // whose four bytes are one union of water_vert and magma_vert). An id the game has no row for
+    // answers -1 and is drawn as lake water, which is what the client falls back to.
+    public static readonly int[] KindOfId = { -1, 0, 1, 2, 3, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, 2 };
+    public static int KindOf(int liquidId) =>
+        liquidId >= 0 && liquidId < KindOfId.Length ? KindOfId[liquidId] : -1;
+
+    // How deep the surface sits over the ground at each vertex, 0 at the shore and 1 at the deepest:
+    // the client shades a liquid between the light and the dark colour of its own band by this, and
+    // the byte the MCLQ keeps in a vertex's four channel bytes is this times 255 (MapHeaders.h's
+    // water_vert.depth). A liquid the editor has just laid down is deep over its whole surface, which
+    // is where Noggit starts a fresh one; the shore comes in from the file's own bytes. Lava and slime
+    // ignore the depth and always read the light end, so their channel carries uv instead.
+    public float[] Depth { get; } = Deep(9 * 9);
+
+    // The two texture coordinates of a vertex, in repeats of the frame set. Water and sea have no room
+    // for them in the file, so they keep the map's own grid, a vertex every four units of texture,
+    // which is what Noggit's default_uv gives them; lava and slime read their own pair off the same
+    // channel bytes the water's depth lives in (MapHeaders.h's magma_vert, divided by 255). A moved
+    // liquid carries its own pair over, or a moved lava would sample one texel of its frames whole.
+    public float[] UvU { get; } = GridU();
+    public float[] UvV { get; } = GridV();
+
+    private static float[] Deep(int n)
+    {
+        var a = new float[n];
+        for (var i = 0; i < n; i++) a[i] = 1f;
+        return a;
+    }
+
+    // The grid uv of a vertex: index row * 9 + col, one quarter of a texture repeat per 8 yd cell.
+    private static float[] GridU()
+    {
+        var a = new float[9 * 9];
+        for (var i = 0; i < a.Length; i++) a[i] = (i % 9) / 4f;
+        return a;
+    }
+
+    private static float[] GridV()
+    {
+        var a = new float[9 * 9];
+        for (var i = 0; i < a.Length; i++) a[i] = (i / 9) / 4f;
+        return a;
+    }
 }
 
 public struct TextureLayer

@@ -9,7 +9,7 @@ namespace Salmiak.Core.Formats;
 public static class MapEditFile
 {
     private const uint Magic = 0x44454D57;
-    private const int Version = 5;
+    private const int Version = 6;
 
     public readonly record struct CameraPose(Vector3 Position, float Yaw, float Pitch);
 
@@ -243,6 +243,14 @@ public static class MapEditFile
             var liq = new LiquidLayer { Type = r.ReadInt32(), MinHeight = r.ReadSingle(), MaxHeight = r.ReadSingle() };
             for (int i = 0; i < liq.Heights.Length; i++) liq.Heights[i] = r.ReadSingle();
             for (int i = 0; i < liq.Render.Length; i++) liq.Render[i] = r.ReadBoolean();
+            // The depth and the frames' own placement came with the liquid from version 6 on: a project
+            // written before it keeps a fresh liquid's own defaults, which is the deep surface and the
+            // map's grid the editor gives anything it lays down.
+            if (version >= 6)
+            {
+                for (int i = 0; i < liq.Depth.Length; i++) liq.Depth[i] = r.ReadSingle();
+                for (int i = 0; i < liq.UvU.Length; i++) { liq.UvU[i] = r.ReadSingle(); liq.UvV[i] = r.ReadSingle(); }
+            }
             ch.Liquid = liq;
         }
         if (version >= 4 && r.ReadBoolean()) ch.ShadowMap = r.ReadBytes(4096);
@@ -254,6 +262,8 @@ public static class MapEditFile
         w.Write(liq.Type); w.Write(liq.MinHeight); w.Write(liq.MaxHeight);
         foreach (var h in liq.Heights) w.Write(h);
         foreach (var b in liq.Render) w.Write(b);
+        foreach (var d in liq.Depth) w.Write(d);
+        for (int i = 0; i < liq.UvU.Length; i++) { w.Write(liq.UvU[i]); w.Write(liq.UvV[i]); }
     }
 
     private static void WriteDoodad(BinaryWriter w, DoodadDef d)

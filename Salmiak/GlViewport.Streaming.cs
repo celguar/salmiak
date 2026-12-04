@@ -239,7 +239,7 @@ public sealed partial class GlViewport
         }
         _tileCache = new();
         _terrain?.Dispose();
-        _terrain = new TerrainRenderer();
+        _terrain = new TerrainRenderer { Liquids = _liquids };
 
         _camera.Position = new Vector3(662f, 445f, 3972f);
         _camera.Pitch = -MathF.PI / 2f + 0.01f;

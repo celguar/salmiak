@@ -22,6 +22,7 @@ public sealed partial class GlViewport : GLWpfControl, IDisposable
     private TextOverlay? _text;
     private GizmoRenderer? _gizmo;
     private TextureCache? _texCache;
+    private LiquidTextures? _liquids;
 
     [System.ComponentModel.DesignerSerializationVisibility(System.ComponentModel.DesignerSerializationVisibility.Hidden)]
     public bool EditMode { get; set; }
@@ -289,8 +290,12 @@ public sealed partial class GlViewport : GLWpfControl, IDisposable
             _texCache?.Dispose();
             _doodads?.Dispose();
             _wmos?.Dispose();
+            //The liquid frame sets belong to the archives, so a new set of them means the sets have
+            //to be read again: the renderer only ever asks this loader for the kinds it can see.
+            _liquids?.Dispose();
         }
         _texCache = new TextureCache(mpq);
+        _liquids = new LiquidTextures(mpq);
         _doodads = new DoodadRenderer(mpq) { RenderDistance = _doodadDist };
         _wmos = new WmoRenderer(mpq) { DoodadSink = _doodads, RenderDistance = _wmoDist };
     }
@@ -816,6 +821,7 @@ public sealed partial class GlViewport : GLWpfControl, IDisposable
             _text?.Dispose();
             _gizmo?.Dispose();
             _texCache?.Dispose();
+            _liquids?.Dispose();
             if (_minimapTex != 0) GL.DeleteTexture(_minimapTex);
         }
         base.Dispose();

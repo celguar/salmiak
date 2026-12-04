@@ -68,7 +68,7 @@ public sealed partial class GlViewport
         InvalidateFlightPaths();
         _tileCache = new();
         _terrain?.Dispose();
-        _terrain = new TerrainRenderer();
+        _terrain = new TerrainRenderer { Liquids = _liquids };
 
         //A map that is one building is opened in one go rather than streamed, which is a stutter
         //rather than a load. The cold load is started here and held for its own moment: there are no

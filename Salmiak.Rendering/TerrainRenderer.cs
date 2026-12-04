@@ -42,6 +42,7 @@ public sealed class TerrainRenderer : IDisposable
         public ushort Pending;
     }
     private int _fallbackTex;
+    private int _blankTex;
 
     // A tile's textures are fetched through the loader thread rather than inside the frame that
     // built the tile, which is what keeps walking onto new ground from stopping the drawing. A
@@ -54,6 +55,15 @@ public sealed class TerrainRenderer : IDisposable
     private int _pendingChunks;
 
     private int _waterShader, _uWaterMVP, _uWaterCamPos, _uWaterFogColor, _uWaterFogRange, _uWaterHighlight, _uWaterFogRate;
+    private int _uWaterAnimTime;
+    private int _uWaterSet0, _uWaterSet1, _uWaterSet2, _uWaterSet3;
+    private int _uWaterRiverLight, _uWaterRiverDark, _uWaterOceanLight, _uWaterOceanDark;
+    private int _uWaterTex0, _uWaterTex1, _uWaterTex2, _uWaterTex3;
+
+    // The frames every liquid is animated from, which the archives are the only one who can read:
+    // whoever built the renderer hands its loader over, and a renderer that gets nothing still draws
+    // its water, only without the frames in it.
+    public LiquidTextures? Liquids { get; set; }
 
     public bool HighlightLiquids { get; set; }
 
@@ -61,13 +71,26 @@ public sealed class TerrainRenderer : IDisposable
     //terrain shader instead of the subtle Blizzard dimming, so the shape of a bake is readable at a
     //glance. It never touches the MCSH data, so exports stay exactly gamelike.
     public bool HighlightShadows { get; set; }
-    private const int WaterStride = 4 * sizeof(float);
+    // A liquid's vertex carries where it is, which of the four frame sets it shades as, how deep it
+    // sits over the ground it drowns, and where its own frames read on the surface: the game's own
+    // MCLQ vertex, whose four channel bytes hold the depth for lake and sea and the pair of
+    // coordinates for lava and slime (MapHeaders.h's mclq_vertex).
+    private const int WaterFloats = 7;
+    private const int WaterStride = WaterFloats * sizeof(float);
+
+    // The liquids' frames run on real time, which is the game's own animtime: about sixteen of them
+    // to the second, and every sea in a map cycles in step because the clock starts when the
+    // renderer is built.
+    private readonly System.Diagnostics.Stopwatch _liquidClock = System.Diagnostics.Stopwatch.StartNew();
 
     private sealed class Tile
     {
         public int Vao, Vbo;
         public ChunkDraw[] Draws = [];
         public int WaterVao, WaterVbo, WaterEbo, WaterIndexCount;
+        // Which of the four frame sets this tile's water reads as, one bit per kind, so the frame
+        // only ever asks the archives for the sets a visible map actually has in it.
+        public int WaterKinds;
         public Vector3 BoundsMin, BoundsMax;
         //Which of this tile's chunks are still waiting for something to be uploaded. The frame
         //only looks at these, so a settled map pays nothing for the staging.
@@ -88,6 +111,22 @@ public sealed class TerrainRenderer : IDisposable
             _uWaterFogRange = GL.GetUniformLocation(_waterShader, "uFogRange");
             _uWaterHighlight = GL.GetUniformLocation(_waterShader, "uHighlight");
             _uWaterFogRate = GL.GetUniformLocation(_waterShader, "uFogRate");
+            _uWaterAnimTime = GL.GetUniformLocation(_waterShader, "uAnimTime");
+            // One uniform per kind rather than an array of them: the four sets are already named
+            // one at a time in the fragment because a sampler cannot be picked by a number only
+            // learned at run time, and the pair of frames and motion follows the same shape.
+            _uWaterSet0 = GL.GetUniformLocation(_waterShader, "uSet0");
+            _uWaterSet1 = GL.GetUniformLocation(_waterShader, "uSet1");
+            _uWaterSet2 = GL.GetUniformLocation(_waterShader, "uSet2");
+            _uWaterSet3 = GL.GetUniformLocation(_waterShader, "uSet3");
+            _uWaterRiverLight = GL.GetUniformLocation(_waterShader, "uRiverLight");
+            _uWaterRiverDark = GL.GetUniformLocation(_waterShader, "uRiverDark");
+            _uWaterOceanLight = GL.GetUniformLocation(_waterShader, "uOceanLight");
+            _uWaterOceanDark = GL.GetUniformLocation(_waterShader, "uOceanDark");
+            _uWaterTex0 = GL.GetUniformLocation(_waterShader, "uTex0");
+            _uWaterTex1 = GL.GetUniformLocation(_waterShader, "uTex1");
+            _uWaterTex2 = GL.GetUniformLocation(_waterShader, "uTex2");
+            _uWaterTex3 = GL.GetUniformLocation(_waterShader, "uTex3");
         }
 
         var wanted = adts as HashSet<AdtFile> ?? new HashSet<AdtFile>(adts);
@@ -117,6 +156,12 @@ public sealed class TerrainRenderer : IDisposable
     public int DrainUploads(int maxTextures, int maxMaps)
     {
         var tex = _texCache;
+
+        //What the liquid loader finished decoding, a whole set at a time. The sets are asked for by
+        //the water pass rather than by a chunk waiting for its ground, so they are stacked whether or
+        //not anything is still missing: a settled map still has its frames to put on the card.
+        Liquids?.TakeUploads(4);
+
         if (tex == null) return _pendingChunks;
 
         //What the loader thread finished decoding, a few this frame. This happens whether or not a
@@ -387,6 +432,7 @@ public sealed class TerrainRenderer : IDisposable
         var verts   = new List<float>();
         var indices = new List<uint>();
 
+        int kinds = 0;
         for (int cy = 0; cy < AdtFile.ChunksPerSide; cy++)
         for (int cx = 0; cx < AdtFile.ChunksPerSide; cx++)
         {
@@ -394,27 +440,34 @@ public sealed class TerrainRenderer : IDisposable
             var liq = chunk?.Liquid;
             if (chunk == null || liq == null) continue;
 
-            float type = liq.Type;
+            //Which set the surface is shaded as, not which liquid it is: the game's LiquidType table
+            //says lake water, sea, lava and slime, and the green lava at 15 shares the ordinary
+            //lava's frames and shading. An id the table has no row for draws as lake water, the same
+            //fallback the client answers with.
+            int kind = Math.Max(0, LiquidLayer.KindOf(liq.Type));
+            kinds |= 1 << kind;
+
             for (int row = 0; row < 8; row++)
             for (int col = 0; col < 8; col++)
             {
                 if (!liq.Render[row * 8 + col]) continue;
 
-                uint b = (uint)(verts.Count / 4);
-                EmitWater(verts, chunk, liq, col,     row,     type);
-                EmitWater(verts, chunk, liq, col + 1, row,     type);
-                EmitWater(verts, chunk, liq, col,     row + 1, type);
-                EmitWater(verts, chunk, liq, col + 1, row + 1, type);
+                uint b = (uint)(verts.Count / WaterFloats);
+                EmitWater(verts, chunk, liq, col,     row,     kind);
+                EmitWater(verts, chunk, liq, col + 1, row,     kind);
+                EmitWater(verts, chunk, liq, col,     row + 1, kind);
+                EmitWater(verts, chunk, liq, col + 1, row + 1, kind);
                 indices.AddRange([b, b + 2, b + 1, b + 1, b + 2, b + 3]);
             }
         }
 
+        tile.WaterKinds = kinds;
         tile.WaterIndexCount = indices.Count;
         if (tile.WaterIndexCount == 0) return;
 
-        for (int v = 0; v < verts.Count / 4; v++)
+        for (int v = 0; v < verts.Count / WaterFloats; v++)
         {
-            var p = new Vector3(verts[v * 4], verts[v * 4 + 1], verts[v * 4 + 2]);
+            var p = new Vector3(verts[v * WaterFloats], verts[v * WaterFloats + 1], verts[v * WaterFloats + 2]);
             min = Vector3.ComponentMin(min, p);
             max = Vector3.ComponentMax(max, p);
         }
@@ -428,17 +481,30 @@ public sealed class TerrainRenderer : IDisposable
         GL.EnableVertexAttribArray(0);
         GL.VertexAttribPointer(1, 1, VertexAttribPointerType.Float, false, WaterStride, 3 * sizeof(float));
         GL.EnableVertexAttribArray(1);
+        GL.VertexAttribPointer(2, 1, VertexAttribPointerType.Float, false, WaterStride, 4 * sizeof(float));
+        GL.EnableVertexAttribArray(2);
+        GL.VertexAttribPointer(3, 2, VertexAttribPointerType.Float, false, WaterStride, 5 * sizeof(float));
+        GL.EnableVertexAttribArray(3);
         tile.WaterEbo = GL.GenBuffer();
         GL.BindBuffer(BufferTarget.ElementArrayBuffer, tile.WaterEbo);
         GL.BufferData(BufferTarget.ElementArrayBuffer, indices.Count * sizeof(uint), indices.ToArray(), BufferUsageHint.StaticDraw);
         GL.BindVertexArray(0);
     }
 
-    private static void EmitWater(List<float> v, MapChunk ch, LiquidLayer liq, int col, int row, float type)
+    //One vertex of the surface: where it is, which set it reads, how deep it sits and where its
+    //frames read. A liquid the editor laid down carries the map's own grid uv, a vertex every four
+    //units of texture which spans two repeats across a chunk, and that is what the client gives
+    //lake and sea, whose files keep no room for a pair of their own; lava and slime carry the pair
+    //the MCLQ read them.
+    private static void EmitWater(List<float> v, MapChunk ch, LiquidLayer liq, int col, int row, int kind)
     {
         var p = ChunkPos(ch, col, row);
         p.Y = liq.Heights[row * 9 + col];
-        v.Add(p.X); v.Add(p.Y); v.Add(p.Z); v.Add(type);
+        int i = row * 9 + col;
+        v.Add(p.X); v.Add(p.Y); v.Add(p.Z);
+        v.Add((float)kind);
+        v.Add(liq.Depth[i]);
+        v.Add(liq.UvU[i]); v.Add(liq.UvV[i]);
     }
 
     public int VisibleTileCount { get; private set; }
@@ -511,6 +577,30 @@ public sealed class TerrainRenderer : IDisposable
 
         if (DebugMode == 0)
         {
+            // The frame sets the water in this view reads, asked for once per kind the view actually
+            // has in it, so a map with no sea in it never pays for reading the sea's thirty frames.
+            // A set whose frames are still on their way keeps its blank stack, which is water at
+            // only its zone's tint: what the surface will be once its frames land.
+            int kinds = 0;
+            foreach (var t in visible) kinds |= t.WaterKinds;
+            var arrays = new int[4];
+            // One set per kind, as the shader reads them: how many frames the loop has, then how far
+            // the set slides over the surface. A set that is not in this view or whose frames are
+            // still on their way keeps one frame, which is read from the blank stack below.
+            var sets = new float[16];
+            for (int k = 0; k < 4; k++)
+            {
+                sets[k * 4] = 1f;
+                if ((kinds & (1 << k)) == 0) continue;
+                var (array, frames, animU, animV) = Liquids?.Get(k) ?? (0, 1, 0f, 0f);
+                arrays[k] = array;
+                // Until its frames land there is only the blank layer to read, so the loop has to
+                // stay on it: a layer past the stack is not something the card can answer for.
+                sets[k * 4] = array != 0 ? frames : 1;
+                sets[k * 4 + 1] = animU;
+                sets[k * 4 + 2] = animV;
+            }
+
             GL.Enable(EnableCap.Blend);
             GL.BlendFunc(BlendingFactor.SrcAlpha, BlendingFactor.OneMinusSrcAlpha);
             GL.DepthMask(false);
@@ -521,6 +611,32 @@ public sealed class TerrainRenderer : IDisposable
             GL.Uniform2(_uWaterFogRange, SceneEnv.FogStart, SceneEnv.FogEnd);
             GL.Uniform1(_uWaterFogRate, SceneEnv.FogRate);
             GL.Uniform1(_uWaterHighlight, HighlightLiquids ? 1 : 0);
+            GL.Uniform1(_uWaterAnimTime, (float)_liquidClock.ElapsedMilliseconds);
+            //The four sets are separate uniforms, so their locations are the driver's own and only
+            //the names say which is which: adding one to the first is not how they were laid out.
+            var setLoc = new[] { _uWaterSet0, _uWaterSet1, _uWaterSet2, _uWaterSet3 };
+            for (var k = 0; k < 4; k++)
+                GL.Uniform4(setLoc[k], sets[k * 4], sets[k * 4 + 1], sets[k * 4 + 2], sets[k * 4 + 3]);
+            GL.Uniform4(_uWaterRiverLight, SceneEnv.WaterLightColor.X, SceneEnv.WaterLightColor.Y,
+                SceneEnv.WaterLightColor.Z, SceneEnv.WaterLightColor.W);
+            GL.Uniform4(_uWaterRiverDark, SceneEnv.WaterDarkColor.X, SceneEnv.WaterDarkColor.Y,
+                SceneEnv.WaterDarkColor.Z, SceneEnv.WaterDarkColor.W);
+            GL.Uniform4(_uWaterOceanLight, SceneEnv.OceanLightColor.X, SceneEnv.OceanLightColor.Y,
+                SceneEnv.OceanLightColor.Z, SceneEnv.OceanLightColor.W);
+            GL.Uniform4(_uWaterOceanDark, SceneEnv.OceanDarkColor.X, SceneEnv.OceanDarkColor.Y,
+                SceneEnv.OceanDarkColor.Z, SceneEnv.OceanDarkColor.W);
+            // The sets sit above the units the ground's own pass holds textures on, so the water
+            // never has to ask for a unit the tile it draws after will take over. A set with no
+            // frames yet reads the blank stack rather than nothing at all: a sampler has to have a
+            // texture, and black is the one texel that leaves water at exactly the zone's own colour.
+            const int WaterUnit = 8;
+            var blank = Blank();
+            var texLoc = new[] { _uWaterTex0, _uWaterTex1, _uWaterTex2, _uWaterTex3 };
+            for (var k = 0; k < 4; k++)
+            {
+                BindArray(WaterUnit + k, arrays[k] != 0 ? arrays[k] : blank);
+                GL.Uniform1(texLoc[k], WaterUnit + k);
+            }
 
             foreach (var tile in visible)
             {
@@ -539,6 +655,15 @@ public sealed class TerrainRenderer : IDisposable
     {
         GL.ActiveTexture(TextureUnit.Texture0 + unit);
         GL.BindTexture(TextureTarget.Texture2D, texId);
+    }
+
+    // A liquid's frames bind as a stack, which is a different binding from the one the ground's units
+    // sit on: a sampler2DArray takes its texture from the array binding, and a texture bound to the
+    // flat one would leave it reading nothing at all.
+    private static void BindArray(int unit, int texId)
+    {
+        GL.ActiveTexture(TextureUnit.Texture0 + unit);
+        GL.BindTexture(TextureTarget.Texture2DArray, texId);
     }
 
     private static void BuildChunk(MapChunk chunk, List<float> verts, List<uint> indices)
@@ -670,6 +795,31 @@ public sealed class TerrainRenderer : IDisposable
         GL.TexImage2D(TextureTarget.Texture2D, 0, PixelInternalFormat.Rgba, 1, 1, 0,
             PixelFormat.Rgba, PixelType.UnsignedByte, d);
         return _fallbackTex;
+    }
+
+    // A stack of one black layer, for a set a view wants but has nothing to hand yet: the sampler
+    // still has to read a texture, and black is the texel that adds nothing to the zone's own water,
+    // so a liquid whose frames are still on their way shows as the water it will be anyway.
+    private int Blank()
+    {
+        if (_blankTex != 0) return _blankTex;
+        byte[] d = [0, 0, 0, 255];
+        _blankTex = GL.GenTexture();
+        GL.BindTexture(TextureTarget.Texture2DArray, _blankTex);
+        GL.TexImage3D(TextureTarget.Texture2DArray, 0, PixelInternalFormat.Rgba, 1, 1, 1, 0,
+            PixelFormat.Rgba, PixelType.UnsignedByte, d);
+        // It has only one layer and one texel, so it asks the card to stay on the level it has and
+        // to keep going past its edge the way a real set does, rather than let a lod invent one.
+        GL.TexParameter(TextureTarget.Texture2DArray, TextureParameterName.TextureMaxLevel, 0);
+        GL.TexParameter(TextureTarget.Texture2DArray, TextureParameterName.TextureMinFilter,
+            (int)TextureMinFilter.Linear);
+        GL.TexParameter(TextureTarget.Texture2DArray, TextureParameterName.TextureMagFilter,
+            (int)TextureMagFilter.Linear);
+        GL.TexParameter(TextureTarget.Texture2DArray, TextureParameterName.TextureWrapS,
+            (int)TextureWrapMode.Repeat);
+        GL.TexParameter(TextureTarget.Texture2DArray, TextureParameterName.TextureWrapT,
+            (int)TextureWrapMode.Repeat);
+        return _blankTex;
     }
 
     private void CacheUniforms()
@@ -856,37 +1006,104 @@ public sealed class TerrainRenderer : IDisposable
 
     private static int CreateWaterShader()
     {
+        // A liquid is not one texture but a whole set of frames, and the vertex says which set it
+        // reads by the kind it is shaded as. The set's own motion and its frame count come from the
+        // LiquidType table, and the frame is the one the game's own animtime lands on, about
+        // sixteen to the second (noggit's liquid_vert.glsl). The uv is what the surface reads at:
+        // lake and sea keep the map's own grid and get their motion from the frames alone, while
+        // lava and slime slide their frames across the surface, one full repeat over 2.88 seconds.
         const string vert = """
             #version 330 core
             layout(location=0) in vec3 aPos;
-            layout(location=1) in float aType;
+            layout(location=1) in float aKind;
+            layout(location=2) in float aDepth;
+            layout(location=3) in vec2 aUv;
             uniform mat4 uMVP;
-            out float vType;
-            out vec3 vWorld;
-            void main() { vType=aType; vWorld=aPos; gl_Position=uMVP*vec4(aPos,1.0); }
+            uniform vec3 uCamPos;
+            uniform float uAnimTime;
+            uniform vec4 uSet0;
+            uniform vec4 uSet1;
+            uniform vec4 uSet2;
+            uniform vec4 uSet3;
+            flat out int vKind;
+            flat out int vFrame;
+            out float vDepth;
+            out vec2 vUv;
+            out float vDist;
+            void main() {
+                gl_Position = uMVP * vec4(aPos, 1.0);
+                vDist = length(aPos - uCamPos);
+                vDepth = aDepth;
+                int k = int(aKind + 0.5);
+                vKind = k;
+                vec4 s;
+                if (k == 0) s = uSet0;
+                else if (k == 1) s = uSet1;
+                else if (k == 2) s = uSet2;
+                else s = uSet3;
+                int n = int(s.x + 0.5);
+                vFrame = n > 1 ? int(ceil(uAnimTime / 60.0)) % n : 0;
+                // Lake and sea read the map's own grid and get their motion from the frames alone,
+                // which is the AnimationX and AnimationY the game carries for them; lava and slime
+                // slide a whole repeat across the surface every 2.88 seconds of the game's time.
+                if (k == 2 || k == 3) vUv = aUv + s.yz * (uAnimTime / 2880.0);
+                else vUv = aUv * s.y;
+            }
             """;
 
+        // The card has no way to pick a sampler with a number it only learns at run time, so the
+        // four sets are named one at a time, the way noggit's own liquid_frag.glsl does it.
         const string frag = """
             #version 330 core
-            in float vType;
-            in vec3 vWorld;
+            flat in int vKind;
+            flat in int vFrame;
+            in float vDepth;
+            in vec2 vUv;
+            in float vDist;
             uniform vec3 uCamPos;
             uniform vec3 uFogColor;
             uniform vec2 uFogRange;
             uniform float uFogRate;
             uniform int uHighlight;
+            uniform vec4 uRiverLight;
+            uniform vec4 uRiverDark;
+            uniform vec4 uOceanLight;
+            uniform vec4 uOceanDark;
+            uniform sampler2DArray uTex0;
+            uniform sampler2DArray uTex1;
+            uniform sampler2DArray uTex2;
+            uniform sampler2DArray uTex3;
             out vec4 FragColor;
             void main() {
-                vec3 c; float a;
-                if (vType > 2.5 && vType < 3.5)      { c = vec3(0.95, 0.35, 0.05); a = 0.95; }
-                else if (vType > 3.5)                { c = vec3(0.30, 0.70, 0.15); a = 0.80; }
-                else                                 { c = vec3(0.13, 0.34, 0.55); a = 0.55; }
-                if (uHighlight == 1) { c = mix(c, vec3(0.4, 0.9, 1.0), 0.35); a = min(a + 0.2, 1.0); }
-                float dist = length(vWorld - uCamPos);
+                vec4 texel;
+                if (vKind == 0) texel = texture(uTex0, vec3(vUv, vFrame));
+                else if (vKind == 1) texel = texture(uTex1, vec3(vUv, vFrame));
+                else if (vKind == 2) texel = texture(uTex2, vec3(vUv, vFrame));
+                else texel = texture(uTex3, vec3(vUv, vFrame));
+
+                vec4 col;
+                if (vKind == 2 || vKind == 3) {
+                    // Lava and slime are their frames alone, their own alpha and all: they carry no
+                    // depth to be mixed by, so nothing of the zone's colours is added to them.
+                    col = texel;
+                } else {
+                    // Lake and sea are the frames added over the zone's own water, which is mixed
+                    // between the light and the dark of the pair by how deep the surface sits, and
+                    // the alpha of that mix is what says how much of the bottom shows through.
+                    vec4 tint = mix(vKind == 1 ? uOceanLight : uRiverLight,
+                                    vKind == 1 ? uOceanDark : uRiverDark, vDepth);
+                    col = vec4(clamp(texel + tint, 0.0, 1.0).rgb, tint.a);
+                }
+
+                if (uHighlight == 1) {
+                    col = mix(col, vec4(0.4, 0.9, 1.0, col.a), 0.35);
+                    col.a = min(col.a + 0.2, 1.0);
+                }
+
                 float span = max(uFogRange.y - uFogRange.x, 0.001);
-                float f1 = dist * (-(1.0 / span)) + uFogRange.y / span;
+                float f1 = vDist * (-(1.0 / span)) + uFogRange.y / span;
                 float fog = 1.0 - min(pow(max(f1, 0.0), uFogRate), 1.0);
-                FragColor = vec4(mix(c, uFogColor, fog), a);
+                FragColor = vec4(mix(col.rgb, uFogColor, fog), col.a);
             }
             """;
 
@@ -903,6 +1120,8 @@ public sealed class TerrainRenderer : IDisposable
         foreach (var t in _tiles.Values) FreeTile(t);
         _tiles.Clear();
         if (_fallbackTex != 0) GL.DeleteTexture(_fallbackTex);
+        if (_blankTex != 0) GL.DeleteTexture(_blankTex);
+        _fallbackTex = _blankTex = 0;
         if (_shader != 0) GL.DeleteProgram(_shader);
         if (_waterShader != 0) GL.DeleteProgram(_waterShader);
         _shader = 0; _waterShader = 0;

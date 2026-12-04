@@ -214,7 +214,16 @@ public sealed partial class GlViewport
     private static LiquidLayer ShiftedLiquid(LiquidLayer lq, float delta, int? newType = null)
     {
         var moved = new LiquidLayer { Type = newType ?? lq.Type, MinHeight = lq.MinHeight + delta, MaxHeight = lq.MaxHeight + delta };
-        for (int i = 0; i < lq.Heights.Length; i++) moved.Heights[i] = lq.Heights[i] + delta;
+        for (int i = 0; i < lq.Heights.Length; i++)
+        {
+            moved.Heights[i] = lq.Heights[i] + delta;
+            // Moving the surface up or down does not move the shore: what a vertex fades by stays
+            // its own, and a liquid whose frames are slid keeps sampling the same texels, so the
+            // three channel values ride over with the vertex (LiquidLayer's Depth and UvU/UvV).
+            moved.Depth[i] = lq.Depth[i];
+            moved.UvU[i] = lq.UvU[i];
+            moved.UvV[i] = lq.UvV[i];
+        }
         for (int i = 0; i < lq.Render.Length; i++) moved.Render[i] = lq.Render[i];
         return moved;
     }
@@ -343,7 +352,15 @@ public sealed partial class GlViewport
         for (int i = 0; i < flat.Heights.Length; i++)
         {
             flat.Heights[i] = level;
-            if (level - ChunkVertexGround(ch, i / 9, i % 9) > MaxLiquidDepth) deep = true;
+            // How deep the new surface sits over the ground it drowns is what fades it, shore to
+            // middle, and the client's own depth byte is exactly that distance in eighths of a yard:
+            // filling it in keeps a laid-down river reading shallow at its edge instead of a whole
+            // body of deep water. Lava and slime keep their frames instead of a depth, so the
+            // channel they read is left at the grid it starts on.
+            var over = level - ChunkVertexGround(ch, i / 9, i % 9);
+            if (over > MaxLiquidDepth) deep = true;
+            if (LiquidLayer.KindOf(flat.Type) < 2)
+                flat.Depth[i] = Math.Clamp(over / MaxLiquidDepth, 0f, 1f);
         }
         for (int i = 0; i < flat.Render.Length; i++)
         {

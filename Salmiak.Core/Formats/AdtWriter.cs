@@ -384,8 +384,21 @@ public static class AdtWriter
 
         int origType = (flags & 0x04) != 0 ? 1 : (flags & 0x08) != 0 ? 2 : (flags & 0x10) != 0 ? 3 : 4;
         if (origType != chunk.Liquid.Type) return true;
+        bool uvChannels = LiquidLayer.KindOf(chunk.Liquid.Type) >= 2;
         for (int i = 0; i < 81; i++)
+        {
             if (BitConverter.ToSingle(m, off + 8 + i * 8 + 4) != chunk.Liquid.Heights[i]) return true;
+            // The channel bytes decide how the surface fades and where its frames sit, so they are
+            // part of the liquid too: a changed one means the tile has to be written out whole.
+            var o = off + 8 + i * 8;
+            if (uvChannels)
+            {
+                var su = Math.Min((int)MathF.Round(chunk.Liquid.UvU[i] * 255f), 65535);
+                var sv = Math.Min((int)MathF.Round(chunk.Liquid.UvV[i] * 255f), 65535);
+                if ((ushort)(m[o] | (m[o + 1] << 8)) != su || (ushort)(m[o + 2] | (m[o + 3] << 8)) != sv) return true;
+            }
+            else if (m[o] != (byte)Math.Clamp((int)MathF.Round(chunk.Liquid.Depth[i] * 255f), 0, 255)) return true;
+        }
         for (int i = 0; i < 64; i++)
             if (((m[off + 8 + 648 + i] & 0x0F) != 0x0F) != chunk.Liquid.Render[i]) return true;
         return false;
@@ -400,13 +413,30 @@ public static class AdtWriter
         WriteF(b, 0, lq.MinHeight);
         WriteF(b, 4, lq.MaxHeight);
 
+        bool uvChannels = LiquidLayer.KindOf(lq.Type) >= 2;
         for (int row = 0; row < 9; row++)
         for (int col = 0; col < 9; col++)
         {
             int i = row * 9 + col;
             int o = 8 + i * 8;
-            float ground = chunk.Position.Z + chunk.Heights[row * 17 + col];
-            b[o] = (byte)Math.Clamp((int)MathF.Round((lq.Heights[i] - ground) * 8f), 0, 255);
+            // A vertex's four leading bytes are one union, read as depth for lake and sea and as the
+            // pair of texture coordinates for lava and slime (MapHeaders.h's mclq_vertex), so what goes
+            // in them follows the kind. The depth is the layer's own byte, kept from the file when the
+            // liquid came from one, which is what keeps an untouched shore from being re-rolled.
+            if (uvChannels)
+            {
+                var su = Math.Min((int)MathF.Round(lq.UvU[i] * 255f), 65535);
+                var sv = Math.Min((int)MathF.Round(lq.UvV[i] * 255f), 65535);
+                b[o] = (byte)su;
+                b[o + 1] = (byte)(su >> 8);
+                b[o + 2] = (byte)sv;
+                b[o + 3] = (byte)(sv >> 8);
+            }
+            else
+            {
+                b[o] = (byte)Math.Clamp((int)MathF.Round(lq.Depth[i] * 255f), 0, 255);
+                b[o + 1] = b[o + 2] = b[o + 3] = 0;
+            }
             WriteF(b, o + 4, lq.Heights[i]);
         }
 

@@ -81,6 +81,12 @@ public static class Lighting
         SceneEnv.ShadowColor = ShadowOf((Vector3) sky.Ambient);
         SceneEnv.ShadowOpacity = sky.ShadowOpacity;
         EditorFogBand(sky.FogEndYards, sky.FogMultiplier);
+        // The water's colours ride with the rest of the zone's: the shaders read them straight off
+        // the scene, and the alpha of each is what the mix carries, so it goes over as it is.
+        SceneEnv.WaterLightColor = (Vector4) sky.RiverLight;
+        SceneEnv.WaterDarkColor = (Vector4) sky.RiverDark;
+        SceneEnv.OceanLightColor = (Vector4) sky.OceanLight;
+        SceneEnv.OceanDarkColor = (Vector4) sky.OceanDark;
     }
 
     // The colour the client's shadow pass is drawn in, and the band that says how much of it lands.
@@ -133,6 +139,12 @@ public static class Lighting
         SceneEnv.Diffuse = new(1f, 1f, 1f);
         SceneEnv.ShadowColor = ShadowOf(SceneEnv.Ambient);
         SceneEnv.ShadowOpacity = ZoneLighting.ShadowOpacityFallback;
+        // No zone to read the water colours from, so they go back to the stand-ins the zones that
+        // never set the bands get: the blues the vanilla client's own water shows.
+        SceneEnv.WaterLightColor = (Vector4) ZoneLighting.FallbackRiverLight;
+        SceneEnv.WaterDarkColor = (Vector4) ZoneLighting.FallbackRiverDark;
+        SceneEnv.OceanLightColor = (Vector4) ZoneLighting.FallbackOceanLight;
+        SceneEnv.OceanDarkColor = (Vector4) ZoneLighting.FallbackOceanDark;
         EditorFogBand(0f, 0f);
     }
 }

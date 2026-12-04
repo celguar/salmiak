@@ -137,9 +137,27 @@ public sealed class ZoneLighting
         return (v & 0xFF000000u) | (b2 << 16) | (b1 << 8) | b0;
     }
 
+    // The water's own two colours, per kind. The client's liquid shaders aren't lit by the ground's
+    // ambient and diffuse at all: they mix a light and a dark colour by how deep the surface is at
+    // the vertex, and Noggit fills those four from light bands 15..18 of the zone's parameter, in
+    // its own order - ocean light, ocean dark, river light, river dark (WorldRender.cpp 2006-2037).
+    // The alpha of each is not a band but one number from the zone's LightParams row, so the colours
+    // come over as vec4s with their alpha already in place; Noggit's own stand-ins for a missing
+    // LightParams row are 0.75 shallow / 1 deep and 0.5 / 1 (Sky.h). Vanilla carries no liquid bands
+    // at all - it has no LiquidType.dbc and its LightIntBand stops at 14 - so a zone that doesn't
+    // set them is left at the blues its water actually shows, which is what these constants are for.
     public readonly record struct Sampled(
         Vector3 Ambient, Vector3 Diffuse, Vector3 SkyTop, Vector3 FogColor,
-        float FogEndYards, float FogMultiplier, float ShadowOpacity);
+        float FogEndYards, float FogMultiplier, float ShadowOpacity,
+        Vector4 RiverLight, Vector4 RiverDark, Vector4 OceanLight, Vector4 OceanDark);
+
+    // The liquid colours of a zone that never set the bands: the blues the vanilla client's own
+    // water reads, for lake and sea, taken a step apart in the same hue so a deep shore still
+    // separates from shallow water the way the bands of the zones that do set them do.
+    public static readonly Vector4 FallbackRiverLight = new(0.450f, 0.546f, 0.679f, 0.5f);
+    public static readonly Vector4 FallbackRiverDark = new(0.043f, 0.075f, 0.259f, 1f);
+    public static readonly Vector4 FallbackOceanLight = new(0.220f, 0.341f, 0.573f, 0.75f);
+    public static readonly Vector4 FallbackOceanDark = new(0.000f, 0.051f, 0.204f, 1f);
 
     // The strength a shadow darkens the ground with, the red byte of the zone's own shadow band as
     // a fraction. The client's shadow pass is an alpha blend, so this is that pass's alpha rather
@@ -187,8 +205,77 @@ public sealed class ZoneLighting
         // the alpha of the client's shadow pass, so the blend reads as one number.
         float shadow = Lerp(IntBandColor(defParam, 9, time).X, IntBandColor(zoneParam, 9, time).X, bestW);
         if (shadow <= 0f) shadow = ShadowOpacityFallback;
-        return new Sampled(amb, dif, top, fog, Math.Clamp(fogD, 150f, 5000f), mult, shadow);
+        // The liquid colours read the same way as every other colour band, and each keeps its own
+        // alpha: a zone that carries no liquid bands, or no LightParams row at all, falls back to
+        // the same blues and alphas every other zone-less-water spot gets, so a mixed pair of
+        // parameters never drags one half's missing read up as a black water.
+        var (riverLight, riverDark, oceanLight, oceanDark) = LiquidColors(defParam, zoneParam, bestW, time);
+        return new Sampled(amb, dif, top, fog, Math.Clamp(fogD, 150f, 5000f), mult, shadow,
+            riverLight, riverDark, oceanLight, oceanDark);
     }
+
+    // The four liquid colours of a spot, mixed between the map's whole-map parameter and the zone
+    // that reaches it by the same weight the colours above use.
+    private (Vector4, Vector4, Vector4, Vector4) LiquidColors(uint defParam, uint zoneParam, float bestW, float time)
+    {
+        var (defOceanLight, defOceanDark, defRiverLight, defRiverDark) = LiquidOf(defParam, time);
+        var (zoneOceanLight, zoneOceanDark, zoneRiverLight, zoneRiverDark) = LiquidOf(zoneParam, time);
+        return (Vector4.Lerp(defRiverLight, zoneRiverLight, bestW), Vector4.Lerp(defRiverDark, zoneRiverDark, bestW),
+                Vector4.Lerp(defOceanLight, zoneOceanLight, bestW), Vector4.Lerp(defOceanDark, zoneOceanDark, bestW));
+    }
+
+    // One parameter's four liquid colours, in the order the caller mixes them: ocean light, ocean
+    // dark, river light, river dark. The colours are bands 15..18 in Noggit's own order (its
+    // SkyColorNames puts ocean light, ocean dark, river light and river dark at the end of the
+    // list, and WorldRender fills the UBO in those four), and each colour's alpha is one number
+    // from that parameter's LightParams row. A band that reads empty gets the fallback colour, so
+    // the vanilla zones that never set a liquid band still get the blues their water shows.
+    private (Vector4, Vector4, Vector4, Vector4) LiquidOf(uint param, float time)
+    {
+        var (oceanShallow, oceanDeep, riverShallow, riverDeep) = LightAlphas(param);
+        Vector4 oceanLight = new(BandColorOr(param, 15, FallbackOceanLight, time), oceanShallow);
+        Vector4 oceanDark = new(BandColorOr(param, 16, FallbackOceanDark, time), oceanDeep);
+        Vector4 riverLight = new(BandColorOr(param, 17, FallbackRiverLight, time), riverShallow);
+        Vector4 riverDark = new(BandColorOr(param, 18, FallbackRiverDark, time), riverDeep);
+        return (oceanLight, oceanDark, riverLight, riverDark);
+    }
+
+    // One band's colour, or the passed stand-in when the zone left it empty: a liquid colour that
+    // reads black would draw water that has no light in it at all, which is not what a zone
+    // without the bands means.
+    private Vector3 BandColorOr(uint param, int band, Vector4 missing, float time)
+    {
+        var c = IntBandColor(param, band, time);
+        return c == Vector3.Zero ? new(missing.X, missing.Y, missing.Z) : c;
+    }
+
+    // The four liquid alphas of a parameter, from its LightParams row: the river's two are the
+    // water shallow and deep pair, the ocean's its own. A vanilla client has no LightParams.dbc
+    // at all and Noggit reads a missing row as 0.75 / 1 for the sea and 0.5 / 1 for the water
+    // (Sky.h's own stand-ins), which is what these fallbacks are.
+    private (float, float, float, float) LightAlphas(uint param)
+    {
+        var oceanShallow = FallbackOceanLight.W;
+        var oceanDeep = FallbackOceanDark.W;
+        var riverShallow = FallbackRiverLight.W;
+        var riverDeep = FallbackRiverDark.W;
+        if (Params != null && param != 0)
+        {
+            int p = Params.IndexOfId(param);
+            if (p >= 0)
+            {
+                // A row that reads zero for one of them only says the zone never filled it: an
+                // alpha of nothing would draw water you could not see at all.
+                oceanShallow = OrFloat(Params.GetF(p, 7), oceanShallow);
+                oceanDeep = OrFloat(Params.GetF(p, 8), oceanDeep);
+                riverShallow = OrFloat(Params.GetF(p, 5), riverShallow);
+                riverDeep = OrFloat(Params.GetF(p, 6), riverDeep);
+            }
+        }
+        return (oceanShallow, oceanDeep, riverShallow, riverDeep);
+    }
+
+    private static float OrFloat(float read, float missing) => read <= 0f ? missing : read;
 
     private Vector3 IntBandColor(uint param, int band, float time)
     {

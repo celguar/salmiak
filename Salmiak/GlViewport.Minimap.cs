@@ -122,7 +122,7 @@ public sealed partial class GlViewport
 
         //The minimap is drawn in one go, so its ground is read where it stands: staging would leave
         //tiles waiting that nothing ever comes to take in.
-        var terr = new TerrainRenderer { FlatLight = true, StageTextures = false };
+        var terr = new TerrainRenderer { FlatLight = true, StageTextures = false, Liquids = _liquids };
         var wmos = new WmoRenderer(_mpq) { RenderDistance = float.MaxValue, StageTextures = false };
         var editedAdts = _editedTiles.Values.ToList();
         terr.SetVisible(editedAdts, _texCache);
