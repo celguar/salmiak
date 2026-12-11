@@ -42,9 +42,11 @@ public static class SceneEnv
     // shadow stays a third of the way to the tint instead of going all the way to it.
     public static float ShadowOpacity = ZoneLighting.ShadowOpacityFallback;
 
-    // How much of the ground's sheen the scene shows. The client keeps this as a whole setting of
-    // its own (its specular console variable is a strength, not an on/off), and the editor runs it
-    // at a half: the sheen sits over the sun's light, and at full it adds another whole copy of a
-    // bright layer's colour over it, which clips sun-facing grass and rock to white.
+    // How much of the sheen the scene shows, on the ground and on sea and lake alike. The client
+    // keeps this as a whole setting of its own (its specular console variable is a strength, not an
+    // on/off), and the editor runs it at a half: the sheen sits over the sun's light, and at full it
+    // adds another whole copy of a bright layer's colour over it, which clips sun-facing grass and
+    // rock to white. Each pass keeps its own shininess, the ground's 20 and the water's 6.0, in its
+    // own shader.
     public static float Specular = 0.5f;
 }

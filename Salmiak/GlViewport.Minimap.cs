@@ -156,6 +156,10 @@ public sealed partial class GlViewport
             GL.Clear(ClearBufferMask.ColorBufferBit | ClearBufferMask.DepthBufferBit);
             terr.Render(cam, 1f);
             wmos.Render(cam, 1f);
+            //The surface comes last here too, so a tile's water is what the eye meets rather than
+            //the doodads and the models painted over it: the saved minimap shows the sea over the
+            //things standing in it the way the client's own does.
+            terr.RenderWater(cam, 1f);
             GL.ReadPixels(0, 0, MinimapTilePx, MinimapTilePx, PixelFormat.Rgba, PixelType.UnsignedByte, rgba);
 
             int rowBytes = MinimapTilePx * 4;

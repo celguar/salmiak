@@ -240,6 +240,13 @@ public sealed partial class GlViewport
         _terrain?.Render(_camera, aspect);
         _doodads?.Render(_camera, aspect);
         _wmos?.Render(_camera, aspect);
+        // The liquid surface comes after everything the world is made of, the way the client keeps
+        // it: the water is tested against the depth the ground, the doodads and the models already
+        // wrote and blends over whatever is behind it, so a doodad or a wall that stands in a river
+        // keeps its own colour only down to where the liquid plane crosses it and the drowned half
+        // comes through the water's alpha. Drawn at the tail of the ground's pass instead, the
+        // objects painted over it at full brightness and read as sitting on top of the sea.
+        _terrain?.RenderWater(_camera, aspect);
 
         if (FlightMode && _brush != null)
         {
