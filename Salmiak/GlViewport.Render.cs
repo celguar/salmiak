@@ -226,7 +226,7 @@ public sealed partial class GlViewport
 
         float aspect = Width > 0 && Height > 0 ? (float)Width / Height : 1f;
         if (_doodads != null) { _doodads.Highlight = DoodadMode; _doodads.AnimateDoodads = DoodadAnimation; }
-        if (_wmos != null) _wmos.Highlight = WmoMode;
+        if (_wmos != null) { _wmos.Highlight = WmoMode; _wmos.HighlightLiquids = LiquidMode; }
         if (_terrain != null) { _terrain.HighlightLiquids = LiquidMode; _terrain.HighlightShadows = ShadowHighlight; }
 
         //The scene's light follows the hour of day and the zone the camera stands in, which is how

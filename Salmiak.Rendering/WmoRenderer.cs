@@ -31,6 +31,12 @@ public sealed class WmoRenderer : IDisposable
         // The world's sun lights this group, instead of the model's own light.
         public bool ExteriorLit;
         public (int Start, int Count, int TexId, bool AlphaTest)[] Batches = [];
+        // The group's own liquid grid, drawn by the shared water program: which of the four frame
+        // sets it reads, and the card's copy of its quads. LiquidKind is -1 when the group has no
+        // liquid to draw.
+        public int LiquidKind = -1;
+        public int LiquidVao, LiquidVbo, LiquidEbo;
+        public int LiquidIndexCount;
     }
     private sealed class GpuWmo
     {
@@ -61,6 +67,19 @@ public sealed class WmoRenderer : IDisposable
     public float RenderDistance { get; set; } = 900f;
 
     public DoodadRenderer? DoodadSink { get; set; }
+
+    // The group's own liquid is drawn by the same water program the ground's water uses, and from
+    // the same frame sets: a renderer is handed the loader the way the ground's renderer is, and
+    // one with nothing handed still draws its models, only without their water in them.
+    private WaterShader? _water;
+    public LiquidTextures? Liquids { get; set; }
+    // Whether the liquid tool is up, which is the mark the ground's liquid carries while it is: a
+    // model's moat reads as liquid too rather than as plain geometry.
+    public bool HighlightLiquids { get; set; }
+
+    // The floats a liquid vertex carries to the water program - position, kind, depth and a uv pair
+    // - the same seven the ground's water is built in, so one program draws both.
+    private const int WaterFloats = 7;
 
     //A model's ground is asked for rather than read: the loader thread opens and decodes it away
     //from the frame, the frame uploads it a few per frame, and a batch whose ground is still coming
@@ -206,7 +225,8 @@ public sealed class WmoRenderer : IDisposable
         if (!_models.TryGetValue(rootPath, out var m)) return;
         if (m != null)
             foreach (var g in m.Groups)
-            { GL.DeleteVertexArray(g.Vao); GL.DeleteBuffer(g.Vbo); GL.DeleteBuffer(g.Ebo); }
+            { GL.DeleteVertexArray(g.Vao); GL.DeleteBuffer(g.Vbo); GL.DeleteBuffer(g.Ebo);
+              if (g.LiquidVao != 0) { GL.DeleteVertexArray(g.LiquidVao); GL.DeleteBuffer(g.LiquidVbo); GL.DeleteBuffer(g.LiquidEbo); } }
         _models.Remove(rootPath);
         //The CPU copy the rays read belongs to the same model, so it goes with it: keeping the
         //geometry of an object that was taken out of the world would leave a bake able to cast its
@@ -251,7 +271,9 @@ public sealed class WmoRenderer : IDisposable
                     min = Vector3.ComponentMin(min, p);
                     max = Vector3.ComponentMax(max, p);
                 }
-                built.Groups.Add(Upload(grp));
+                var gpu = Upload(grp);
+                UploadLiquid(grp, gpu, ref min, ref max);
+                built.Groups.Add(gpu);
             }
             if (built.Groups.Count > 0)
             {
@@ -437,6 +459,108 @@ public sealed class WmoRenderer : IDisposable
         return g;
     }
 
+    // The group's liquid grid, built into the quads the water program draws. The arm is the
+    // group's: the type of the first tile with liquid, row-major over the tile grid, picks the
+    // frames the whole grid is drawn with - the way the client draws one set per group. Types 0,
+    // 4 and 8 draw water, 2 and 6 lava, 3 and 7 slime, and the rest nothing at all; the tile's
+    // bit 7 is the parity flag the client's flood fill stores, which this data sets on only a few
+    // tiles and which the client otherwise draws through, so it is left aside.
+    private void UploadLiquid(WmoFile.Group grp, GpuGroup g, ref Vector3 min, ref Vector3 max)
+    {
+        g.LiquidKind = -1;
+        if (!grp.HasLiquid) return;
+        int vx = grp.LiquidVertsX, vy = grp.LiquidVertsY;
+        int tx = grp.LiquidTilesX, ty = grp.LiquidTilesY;
+        if (vx <= 0 || vy <= 0 || tx <= 0 || ty <= 0
+            || grp.LiquidVerts.Length < vx * vy * 8 || grp.LiquidTiles.Length < tx * ty) return;
+
+        int kind = -1;
+        for (int i = 0; i < grp.LiquidTiles.Length; i++)
+        {
+            int nib = grp.LiquidTiles[i] & 0xF;
+            if (nib == 0xF) continue;
+            kind = nib is 0 or 4 or 8 ? 0 : nib is 2 or 6 ? 2 : nib is 3 or 7 ? 3 : -1;
+            break;
+        }
+        if (kind < 0) return;
+
+        var corner = new Vector3(grp.LiquidCorner.X, grp.LiquidCorner.Y, grp.LiquidCorner.Z);
+        bool water = kind == 0;
+        // The client's strip walks a tile's corners as top-left, bottom-left, bottom-right,
+        // top-right, each a cell of 4.1666665 yards from the grid's corner.
+        int[] ox = { 0, 0, 1, 1 }, oy = { 0, 1, 1, 0 };
+        var verts = new List<float>(tx * ty * 6 * 8);
+        var indices = new List<uint>(tx * ty * 6);
+        float hmin = float.MaxValue, hmax = float.MinValue;
+
+        for (int y = 0; y < ty; y++)
+        for (int x = 0; x < tx; x++)
+        {
+            if ((grp.LiquidTiles[y * tx + x] & 0xF) == 0xF) continue;
+            uint baseIdx = (uint)(verts.Count / WaterFloats);
+            for (int c = 0; c < 4; c++)
+            {
+                int off = ((y + oy[c]) * vx + (x + ox[c])) * 8;
+                float px = (x + ox[c]) * 4.1666665f + corner.X;
+                float py = (y + oy[c]) * 4.1666665f + corner.Y;
+                float height = BitConverter.ToSingle(grp.LiquidVerts, off + 4);
+                if (height < hmin) hmin = height;
+                if (height > hmax) hmax = height;
+                verts.Add(px); verts.Add(py); verts.Add(height);
+                verts.Add(kind);
+                if (water)
+                {
+                    // Water carries its depth in the first channel byte and reads the frames at
+                    // the grid's own uv, a whole tile to a cell.
+                    verts.Add(grp.LiquidVerts[off] / 255f);
+                    verts.Add((px - corner.X) * 0.24f);
+                    verts.Add((py - corner.Y) * 0.24f);
+                }
+                else
+                {
+                    // Magma carries the pair of coordinates its frames read at, a sixteenth of a
+                    // unit to the count, and no depth to be mixed by.
+                    short s = BitConverter.ToInt16(grp.LiquidVerts, off);
+                    short t = BitConverter.ToInt16(grp.LiquidVerts, off + 2);
+                    verts.Add(1f);
+                    verts.Add(s * (1f / 256f));
+                    verts.Add(t * (1f / 256f));
+                }
+            }
+            indices.Add(baseIdx); indices.Add(baseIdx + 1); indices.Add(baseIdx + 2);
+            indices.Add(baseIdx); indices.Add(baseIdx + 2); indices.Add(baseIdx + 3);
+        }
+        if (verts.Count == 0) return;
+
+        g.LiquidVao = GL.GenVertexArray();
+        GL.BindVertexArray(g.LiquidVao);
+        g.LiquidVbo = GL.GenBuffer();
+        GL.BindBuffer(BufferTarget.ArrayBuffer, g.LiquidVbo);
+        GL.BufferData(BufferTarget.ArrayBuffer, verts.Count * sizeof(float), verts.ToArray(), BufferUsageHint.StaticDraw);
+        // Seven floats to the vertex, the layout the water program reads: position, kind, depth and
+        // a uv pair - the same shape the ground's water is built in, so one program draws both.
+        const int stride = WaterFloats * sizeof(float);
+        GL.VertexAttribPointer(0, 3, VertexAttribPointerType.Float, false, stride, 0);
+        GL.EnableVertexAttribArray(0);
+        GL.VertexAttribPointer(1, 1, VertexAttribPointerType.Float, false, stride, 3 * sizeof(float));
+        GL.EnableVertexAttribArray(1);
+        GL.VertexAttribPointer(2, 1, VertexAttribPointerType.Float, false, stride, 4 * sizeof(float));
+        GL.EnableVertexAttribArray(2);
+        GL.VertexAttribPointer(3, 2, VertexAttribPointerType.Float, false, stride, 5 * sizeof(float));
+        GL.EnableVertexAttribArray(3);
+        g.LiquidEbo = GL.GenBuffer();
+        GL.BindBuffer(BufferTarget.ElementArrayBuffer, g.LiquidEbo);
+        GL.BufferData(BufferTarget.ElementArrayBuffer, indices.Count * sizeof(uint), indices.ToArray(), BufferUsageHint.StaticDraw);
+        GL.BindVertexArray(0);
+        g.LiquidKind = kind;
+        g.LiquidIndexCount = indices.Count;
+
+        // The grid lies in the model's own space like its triangles, so it widens the model's
+        // bounds by however far its cells reach past them.
+        min = Vector3.ComponentMin(min, new Vector3(corner.X, corner.Y, hmin));
+        max = Vector3.ComponentMax(max, new Vector3(corner.X + tx * 4.1666665f, corner.Y + ty * 4.1666665f, hmax));
+    }
+
     public void Render(Camera camera, float aspect)
     {
         if (!Enabled || _instances.Count == 0 || _shader == 0) return;
@@ -492,6 +616,73 @@ public sealed class WmoRenderer : IDisposable
             }
         }
         GL.BindVertexArray(0);
+
+        // The group's own liquid grid, drawn last by the shared water program: it is tested
+        // against the depth the geometry above already wrote and blends over whatever lies behind
+        // it, the way the client keeps its liquid passes after the scene's.
+        RenderLiquid(camera, aspect, vp, frustum, camPos);
+    }
+
+    // A model's own liquid, drawn by the water program the ground's water uses. The instances are
+    // culled the same way the geometry is, and only the frame sets the visible liquid actually
+    // reads are asked for, so a map whose water is all one kind never pays for the others.
+    private void RenderLiquid(Camera camera, float aspect, Matrix4 vp, Frustum frustum, Vector3 camPos)
+    {
+        if (Liquids == null) return;
+
+        // The frames a group's liquid reads are stacked here rather than left to the ground's water
+        // pass, so the model's moat is never left waiting on a renderer that may not be drawing: a
+        // map viewed without its ground still puts its water on the card. The call is cheap when
+        // nothing is ready, and stacking a set that is already up is a no-op.
+        Liquids.TakeUploads(4);
+
+        var visible = new List<Instance>();
+        int kinds = 0;
+        foreach (var inst in _instances)
+        {
+            var center = Vector3.TransformPosition(inst.Wmo.Center, inst.Transform);
+            float scale = MathF.Max(inst.Transform.Row0.Xyz.Length,
+                          MathF.Max(inst.Transform.Row1.Xyz.Length, inst.Transform.Row2.Xyz.Length));
+            float radius = inst.Wmo.Radius * scale;
+            if ((center - camPos).Length - radius > RenderDistance) continue;
+            if (!frustum.IntersectsSphere(center, radius)) continue;
+            bool has = false;
+            foreach (var grp in inst.Wmo.Groups)
+                if (grp.LiquidKind >= 0) { kinds |= 1 << grp.LiquidKind; has = true; }
+            if (has) visible.Add(inst);
+        }
+        if (visible.Count == 0) return;
+
+        _water ??= new WaterShader();
+        _water.Begin();
+        _water.SetScene(camera, aspect, HighlightLiquids);
+        // The water program is bound by hand here rather than left to the ground's pass: the
+        // geometry above drew with the model's own shader, and the surface reads its frames through
+        // a program of its own, so the draws that follow have to name it.
+        GL.UseProgram(_water.Program);
+        _water.SetSets(kinds, Liquids);
+
+        foreach (var inst in visible)
+        {
+            var mvp = inst.Transform * vp;
+            var model = inst.Transform;
+            GL.UniformMatrix4(_water.UMvp, false, ref mvp);
+            GL.UniformMatrix4(_water.UModel, false, ref model);
+            // The liquid plane faces the group's own up, which in the model's space is +Z; where
+            // that lands in the world is what the sheen reads, so it is taken through the instance
+            // rather than assumed, and a model turned on its side keeps its glare right.
+            var n = Vector3.TransformNormal(Vector3.UnitZ, inst.Transform);
+            GL.Uniform3(_water.UNormal, ref n);
+            foreach (var grp in inst.Wmo.Groups)
+            {
+                if (grp.LiquidKind < 0 || grp.LiquidIndexCount == 0) continue;
+                GL.BindVertexArray(grp.LiquidVao);
+                GL.BindBuffer(BufferTarget.ElementArrayBuffer, grp.LiquidEbo);
+                GL.DrawElements(PrimitiveType.Triangles, grp.LiquidIndexCount, DrawElementsType.UnsignedInt, 0);
+            }
+        }
+        GL.BindVertexArray(0);
+        _water.End();
     }
 
     private void CreateShader()
@@ -868,13 +1059,16 @@ public sealed class WmoRenderer : IDisposable
         foreach (var m in _models.Values)
             if (m != null)
                 foreach (var g in m.Groups)
-                { GL.DeleteVertexArray(g.Vao); GL.DeleteBuffer(g.Vbo); GL.DeleteBuffer(g.Ebo); }
+                { GL.DeleteVertexArray(g.Vao); GL.DeleteBuffer(g.Vbo); GL.DeleteBuffer(g.Ebo);
+                  if (g.LiquidVao != 0) { GL.DeleteVertexArray(g.LiquidVao); GL.DeleteBuffer(g.LiquidVbo); GL.DeleteBuffer(g.LiquidEbo); } }
         _models.Clear();
         _cpuGroups.Clear();
         _cpuFloats = 0;
         _cpuTex.Clear();
         _cpuTexBytes = 0;
         _instances.Clear();
+        _water?.Dispose();
+        _water = null;
         if (_shader != 0) GL.DeleteProgram(_shader);
         if (_idShader != 0) GL.DeleteProgram(_idShader);
         if (_fbo != 0) { GL.DeleteFramebuffer(_fbo); GL.DeleteTexture(_fboColor); GL.DeleteRenderbuffer(_fboDepth); }

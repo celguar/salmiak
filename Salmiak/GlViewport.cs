@@ -297,7 +297,7 @@ public sealed partial class GlViewport : GLWpfControl, IDisposable
         _texCache = new TextureCache(mpq);
         _liquids = new LiquidTextures(mpq);
         _doodads = new DoodadRenderer(mpq) { RenderDistance = _doodadDist };
-        _wmos = new WmoRenderer(mpq) { DoodadSink = _doodads, RenderDistance = _wmoDist };
+        _wmos = new WmoRenderer(mpq) { DoodadSink = _doodads, RenderDistance = _wmoDist, Liquids = _liquids };
     }
 
     private float _doodadDist = 1350f, _wmoDist = 900f;

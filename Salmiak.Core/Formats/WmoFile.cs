@@ -41,6 +41,15 @@ public static class WmoFile
         // own MOHD light. The group's flag word sits 8 bytes into its header, and both its exterior
         // bits mean the same thing to the renderer: either one lights the group with the zone.
         public bool ExteriorLit;
+        // The group's own liquid grid, the MLIQ subchunk, kept as it lies in the file: the renderer
+        // reads it per the arm the group's first liquid tile picks, the way the client draws one set
+        // of frames per group. Empty when the group carries no liquid.
+        public bool HasLiquid;
+        public int LiquidVertsX, LiquidVertsY, LiquidTilesX, LiquidTilesY;
+        public Vector3 LiquidCorner;
+        public ushort LiquidMaterialId;
+        public byte[] LiquidVerts = [];
+        public byte[] LiquidTiles = [];
     }
 
     public const int GroupVertexStride = 12;
@@ -168,6 +177,11 @@ public static class WmoFile
         byte[] cv = [];
         var batches = new List<(int start, int count, int material)>();
         bool exteriorLit = false;
+        bool hasLiquid = false;
+        int lvx = 0, lvy = 0, ltx = 0, lty = 0;
+        Vector3 lcorner = default;
+        ushort lmat = 0;
+        byte[] lverts = [], ltiles = [];
 
         stream.Position = 0;
         while (stream.Position < stream.Length - 8)
@@ -232,6 +246,32 @@ public static class WmoFile
                                 batches.Add(((int)startIndex, count, materialId));
                             }
                             break;
+                        case "MLIQ":
+                            // The group's liquid grid: a header of the vertex and tile counts and
+                            // the grid's corner, then 8 bytes per grid vertex and a flag byte per
+                            // tile. The vertex layout follows the arm the tiles pick - a depth byte
+                            // and a height for water, a pair of coordinates and a height for magma -
+                            // so it is kept raw and read by the renderer, which knows the arm.
+                            if (ss >= 30)
+                            {
+                                int avx = r.ReadInt32(), avy = r.ReadInt32();
+                                int atx = r.ReadInt32(), aty = r.ReadInt32();
+                                var ac = new Vector3(r.ReadSingle(), r.ReadSingle(), r.ReadSingle());
+                                ushort am = r.ReadUInt16();
+                                if (avx > 0 && avy > 0 && atx > 0 && aty > 0)
+                                {
+                                    long nv = (long)avx * avy, nt = (long)atx * aty;
+                                    if (ss >= 30 + nv * 8 + nt)
+                                    {
+                                        lverts = r.ReadBytes((int)(nv * 8));
+                                        ltiles = r.ReadBytes((int)nt);
+                                        lvx = avx; lvy = avy; ltx = atx; lty = aty;
+                                        lcorner = ac; lmat = am;
+                                        hasLiquid = true;
+                                    }
+                                }
+                            }
+                            break;
                     }
                     stream.Position = sstart + ss;
                 }
@@ -265,6 +305,16 @@ public static class WmoFile
         for (int i = 0; i < vi.Length; i++) indices[i] = vi[i];
 
         var g = new Group { Vertices = verts, Indices = indices, HasVertexColors = hasCv, ExteriorLit = exteriorLit };
+        if (hasLiquid)
+        {
+            g.HasLiquid = true;
+            g.LiquidVertsX = lvx; g.LiquidVertsY = lvy;
+            g.LiquidTilesX = ltx; g.LiquidTilesY = lty;
+            g.LiquidCorner = lcorner;
+            g.LiquidMaterialId = lmat;
+            g.LiquidVerts = lverts;
+            g.LiquidTiles = ltiles;
+        }
         foreach (var (s, c, mat) in batches)
         {
             string tex = mat >= 0 && mat < root.MaterialTextures.Count ? root.MaterialTextures[mat] : "";
