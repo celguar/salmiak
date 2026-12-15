@@ -298,6 +298,10 @@ public sealed partial class GlViewport : GLWpfControl, IDisposable
         _liquids = new LiquidTextures(mpq);
         _doodads = new DoodadRenderer(mpq) { RenderDistance = _doodadDist };
         _wmos = new WmoRenderer(mpq) { DoodadSink = _doodads, RenderDistance = _wmoDist, Liquids = _liquids };
+        //The sky's stars and discs are read from the archives too, so a new set means the star
+        //model is rebuilt and the disc textures read again; the hand-over itself touches no GL
+        //state, it happens on the next drawn frame.
+        _sky?.Attach(mpq, _texCache);
     }
 
     private float _doodadDist = 1350f, _wmoDist = 900f;

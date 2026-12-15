@@ -10,6 +10,26 @@ public static class SceneEnv
     public static float FogStart = 700f;
     public static float FogEnd   = 1350f;
 
+    // The sky dome's four middle rings, between the zenith colour at the apex and the horizon
+    // colour at the rim. The client colours its dome from six colour bands of the zone's light
+    // (its bands 2 to 7, the apex down to the rim) and moves them toward the dawn glow at the
+    // hours the glow track names; Lighting fills these from the zone's bands 4 to 7. A zone that
+    // carries no bands gets the plain ramp between the two colours the dome already had, so the
+    // dome reads the same with and without a Light.dbc to read.
+    public static Vector3 SkyRing1 = Ramp(0.2f);
+    public static Vector3 SkyRing2 = Ramp(0.4f);
+    public static Vector3 SkyRing3 = Ramp(0.6f);
+    public static Vector3 SkyRing4 = Ramp(0.8f);
+
+    // The flat colour the client draws the sun disc and both moons with: its colour band 9, the
+    // band every body's colour is copied from at the light table's build. Lighting fills it from
+    // the zone's band 10; a zone without one keeps white, which is what the bodies' own colour
+    // stands in for.
+    public static Vector3 CelestialColor = new(1f, 1f, 1f);
+
+    internal static Vector3 Ramp(float t)
+        => ZenithColor + (HorizonColor - ZenithColor) * t;
+
     public static Vector3 Ambient  = new(0.5f, 0.5f, 0.5f);
     public static Vector3 Diffuse  = new(1f, 1f, 1f);
 

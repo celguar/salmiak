@@ -81,6 +81,9 @@ public sealed partial class GlViewport
             GL.ClearColor(hz.X, hz.Y, hz.Z, 1f);
             GL.Enable(EnableCap.DepthTest);
             _sky = new SkyRenderer();
+            // The archives may already be in hand when the first frame runs; if they are, the sky
+            // reads its stars and discs from them right away.
+            if (_mpq != null && _texCache != null) _sky.Attach(_mpq, _texCache);
             _brush = new BrushOverlay();
             _text = new TextOverlay();
             _gizmo = new GizmoRenderer();
@@ -208,6 +211,11 @@ public sealed partial class GlViewport
 
         var upload = PhaseMark();
 
+        // The clear colour is the horizon band of the light the scene is drawn with, so the sky
+        // meets the ground without a seam where the dome's rim ends; it is read again every frame
+        // because the hour and the zone under the camera both move it.
+        var hz = SceneEnv.HorizonColor;
+        GL.ClearColor(hz.X, hz.Y, hz.Z, 1f);
         GL.Clear(ClearBufferMask.ColorBufferBit | ClearBufferMask.DepthBufferBit);
 
         //Cold load: the world is not whole yet, so the client's loading screen stands in for the

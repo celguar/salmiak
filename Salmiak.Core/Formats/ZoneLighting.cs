@@ -149,7 +149,9 @@ public sealed class ZoneLighting
     public readonly record struct Sampled(
         Vector3 Ambient, Vector3 Diffuse, Vector3 SkyTop, Vector3 FogColor,
         float FogEndYards, float FogMultiplier, float ShadowOpacity,
-        Vector4 RiverLight, Vector4 RiverDark, Vector4 OceanLight, Vector4 OceanDark);
+        Vector4 RiverLight, Vector4 RiverDark, Vector4 OceanLight, Vector4 OceanDark,
+        Vector3 SkyRing1, Vector3 SkyRing2, Vector3 SkyRing3, Vector3 SkyRing4,
+        Vector3 Celestial);
 
     // The liquid colours of a zone that never set the bands: the blues the vanilla client's own
     // water reads, for lake and sea, taken a step apart in the same hue so a deep shore still
@@ -210,8 +212,19 @@ public sealed class ZoneLighting
         // the same blues and alphas every other zone-less-water spot gets, so a mixed pair of
         // parameters never drags one half's missing read up as a black water.
         var (riverLight, riverDark, oceanLight, oceanDark) = LiquidColors(defParam, zoneParam, bestW, time);
+        // The sky dome's own rings and the bodies' colour. The client's dome is coloured from six
+        // colour bands - its band 2 at the apex down to its band 7 at the rim - and the sun and
+        // moons take their flat colour from its band 9. Its band k is this file's band k + 1 (the
+        // client keys a band off 18·param − 17 + k, this file off 18·(param − 1) + b), so the
+        // apex and the rim are the SkyTop and the fog colour already read above, and the four in
+        // between plus the bodies' colour are read here.
+        Vector3 ring1 = Vector3.Lerp(IntBandColor(defParam, 4, time), IntBandColor(zoneParam, 4, time), bestW);
+        Vector3 ring2 = Vector3.Lerp(IntBandColor(defParam, 5, time), IntBandColor(zoneParam, 5, time), bestW);
+        Vector3 ring3 = Vector3.Lerp(IntBandColor(defParam, 6, time), IntBandColor(zoneParam, 6, time), bestW);
+        Vector3 ring4 = Vector3.Lerp(IntBandColor(defParam, 7, time), IntBandColor(zoneParam, 7, time), bestW);
+        Vector3 celestial = Vector3.Lerp(IntBandColor(defParam, 10, time), IntBandColor(zoneParam, 10, time), bestW);
         return new Sampled(amb, dif, top, fog, Math.Clamp(fogD, 150f, 5000f), mult, shadow,
-            riverLight, riverDark, oceanLight, oceanDark);
+            riverLight, riverDark, oceanLight, oceanDark, ring1, ring2, ring3, ring4, celestial);
     }
 
     // The four liquid colours of a spot, mixed between the map's whole-map parameter and the zone
