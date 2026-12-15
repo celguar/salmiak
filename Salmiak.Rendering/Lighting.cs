@@ -36,6 +36,10 @@ public static class Lighting
     // The zone's two light colours live on SceneEnv, which is what the renderers read: ambient is
     // what a surface facing away from the sun is lit by, diffuse is what the sun itself adds. Both
     // belong to the zone sampled at the place looked at.
+    //
+    // The sky reads more of the same bands than the ground does: the dome's four middle rings are
+    // bands 4 to 7 and the sun and moons their flat colour is band 10, both carried on the sample
+    // the zone was asked for, and both landed on SceneEnv with the rest.
 
     // Noggit's fog far clip: 791.666687 for vanilla zones, 1583.333374 for wrath/tbc ones. The
     // curve exponent below is read off this, so a zone whose fog range reaches past it gets the
@@ -78,6 +82,11 @@ public static class Lighting
         SceneEnv.Diffuse = (Vector3) sky.Diffuse;
         SceneEnv.HorizonColor = (Vector3) sky.FogColor;
         SceneEnv.ZenithColor = (Vector3) sky.SkyTop;
+        SceneEnv.SkyRing1 = (Vector3) sky.SkyRing1;
+        SceneEnv.SkyRing2 = (Vector3) sky.SkyRing2;
+        SceneEnv.SkyRing3 = (Vector3) sky.SkyRing3;
+        SceneEnv.SkyRing4 = (Vector3) sky.SkyRing4;
+        SceneEnv.CelestialColor = (Vector3) sky.Celestial;
         SceneEnv.ShadowColor = ShadowOf((Vector3) sky.Ambient);
         SceneEnv.ShadowOpacity = sky.ShadowOpacity;
         EditorFogBand(sky.FogEndYards, sky.FogMultiplier);
@@ -137,6 +146,13 @@ public static class Lighting
     {
         SceneEnv.Ambient = new(0.498f, 0.498f, 0.498f);
         SceneEnv.Diffuse = new(1f, 1f, 1f);
+        // No zone to read the sky's rings and the bodies' colour from, so they go back to the plain
+        // ramp between the two colours the dome had before the bands were read at all.
+        SceneEnv.SkyRing1 = SceneEnv.Ramp(0.2f);
+        SceneEnv.SkyRing2 = SceneEnv.Ramp(0.4f);
+        SceneEnv.SkyRing3 = SceneEnv.Ramp(0.6f);
+        SceneEnv.SkyRing4 = SceneEnv.Ramp(0.8f);
+        SceneEnv.CelestialColor = new(1f, 1f, 1f);
         SceneEnv.ShadowColor = ShadowOf(SceneEnv.Ambient);
         SceneEnv.ShadowOpacity = ZoneLighting.ShadowOpacityFallback;
         // No zone to read the water colours from, so they go back to the stand-ins the zones that
