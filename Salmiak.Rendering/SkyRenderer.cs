@@ -444,8 +444,8 @@ public sealed class SkyRenderer : IDisposable
             for (int c = 0; c < DomeCols; c++)
             {
                 int c1 = (c + 1) % DomeCols;
-                idx.Add((uint)r0); idx.Add((uint)r1); idx.Add((uint)(r0 + c1));
-                idx.Add((uint)r0); idx.Add((uint)(r1 + c1)); idx.Add((uint)(r1));
+                idx.Add((uint)(r0 + c)); idx.Add((uint)(r1 + c)); idx.Add((uint)(r0 + c1));
+                idx.Add((uint)(r0 + c)); idx.Add((uint)(r1 + c1)); idx.Add((uint)(r1 + c));
             }
         }
         _domeEboCount = idx.Count;
