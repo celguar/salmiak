@@ -444,7 +444,9 @@ public sealed class SkyRenderer : IDisposable
             for (int c = 0; c < DomeCols; c++)
             {
                 int c1 = (c + 1) % DomeCols;
-                idx.Add((uint)(r0 + c)); idx.Add((uint)(r1 + c)); idx.Add((uint)(r0 + c1));
+                // Both halves of the quad share the same diagonal (apex-left to rim-right), so the
+                // pair tiles without overlapping or leaving the corner gaps a crossed split leaves.
+                idx.Add((uint)(r0 + c)); idx.Add((uint)(r0 + c1)); idx.Add((uint)(r1 + c1));
                 idx.Add((uint)(r0 + c)); idx.Add((uint)(r1 + c1)); idx.Add((uint)(r1 + c));
             }
         }
