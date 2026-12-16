@@ -26,6 +26,11 @@ public sealed partial class GlViewport
     private Salmiak.Core.Formats.ZoneLighting? _zoneLight;
     private bool _zoneLightTried;
 
+    // The map's own id, resolved from the Map.dbc directory column once per map name: the client
+    // keys its light list on that number, and so does the light below. -2 means never resolved.
+    private int _mapIdCached = -2;
+    private string? _mapIdCachedFor;
+
     private readonly Stopwatch _sw = Stopwatch.StartNew();
     private long _lastMs;
 
@@ -143,15 +148,8 @@ public sealed partial class GlViewport
     {
         Lighting.SetDayHour(DayHour);
 
-        // Only the two whole continents carry the light bands, so a park or a dungeon keeps the
-        // plain midday light instead.
-        int continent = ContinentOf(_mapName);
-        if (continent < 0 || _mpq == null)
-        {
-            Lighting.ApplyDefault();
-            return;
-        }
-
+        // The bands never move while the window holds the same MPQ, so they are read once and
+        // kept; only the frame the hour asks for changes from here on.
         if (_zoneLightTried)
         {
             if (_zoneLight == null)
@@ -160,10 +158,8 @@ public sealed partial class GlViewport
                 return;
             }
         }
-        else
+        else if (_mpq != null)
         {
-            // The bands never move while the window holds the same MPQ, so they are read once and
-            // kept; only the frame the hour asks for changes from here on.
             _zoneLightTried = true;
             var mpq = _mpq;
             try { _zoneLight = Salmiak.Core.Formats.ZoneLighting.Load(p => mpq.OpenFile(p)); }
@@ -174,9 +170,57 @@ public sealed partial class GlViewport
                 return;
             }
         }
+        if (_zoneLight == null)
+        {
+            Lighting.ApplyDefault();
+            return;
+        }
 
+        // The two continents carry the light bands under their own names, and every other map
+        // under its own id in the same table: a dungeon or a custom map reads the rows the client
+        // would gather for that map, and only a map the table knows nothing about - a park the
+        // editor invented - keeps the plain midday light instead.
         var cam = _camera.Position;
-        Lighting.ApplyZone(_zoneLight.SampleAt(continent, cam.X, cam.Z, Lighting.DayKey));
+        int continent = ContinentOf(_mapName);
+        var sky = continent >= 0
+            ? _zoneLight.SampleAt(continent, cam.X, cam.Z, Lighting.DayKey)
+            : KnownMapIdOf(_mapName) is int mapId
+                ? _zoneLight.SampleForMap(mapId, cam.X, cam.Z, Lighting.DayKey)
+                : null;
+        if (sky == null) Lighting.ApplyDefault();
+        else Lighting.ApplyZone(sky.Value);
+    }
+
+    // The map's own id from the Map.dbc directory column - the same name the editor loads the map
+    // by - or -1 when the table knows no such map. Resolved once per name and kept, because the
+    // light below asks for it every frame.
+    private int KnownMapIdOf(string? map)
+    {
+        if (string.IsNullOrEmpty(map)) return -1;
+        if (_mapIdCachedFor == map) return _mapIdCached;
+        _mapIdCachedFor = map;
+        _mapIdCached = -1;
+        if (_mpq == null) return -1;
+        try
+        {
+            using var s = _mpq.OpenFile(@"DBFilesClient\Map.dbc");
+            var dbc = Salmiak.Core.Formats.DbcFile.Read(s);
+            for (int i = 0; i < dbc.RecordCount; i++)
+            {
+                uint dirOfs = dbc.GetU(i, 1);
+                if (dirOfs == 0 || dirOfs >= dbc.StringBlock.Length) continue;
+                int end = (int)dirOfs;
+                while (end < dbc.StringBlock.Length && dbc.StringBlock[end] != 0) end++;
+                string dir = System.Text.Encoding.UTF8.GetString(dbc.StringBlock, (int)dirOfs, end - (int)dirOfs);
+                if (string.Equals(dir, map, StringComparison.OrdinalIgnoreCase))
+                {
+                    _mapIdCached = (int)dbc.GetU(i, 0);
+                    return _mapIdCached;
+                }
+            }
+        }
+        catch { /* the table is unreadable: the map stays unregistered and the light stays plain */ }
+        return _mapIdCached;
     }
 
     private void RenderFrame()
