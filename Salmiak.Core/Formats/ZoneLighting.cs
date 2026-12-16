@@ -191,6 +191,47 @@ public sealed class ZoneLighting
             float w = f1 > f0 ? Math.Clamp((f1 - dist) / (f1 - f0), 0f, 1f) : 1f;
             if (w > bestW) { bestW = w; zoneParam = p; }
         }
+        return Blend(defParam, zoneParam, bestW, time);
+    }
+
+    // The same, for a map that is not one of the two continents: the client keys its light list
+    // on the map's own id, not on a continent - entering a map gathers the Light records whose
+    // map column is that id (tables 0x6d6170), the record at (0, 0, 0) is the map's whole-map
+    // base light and the rest are area lights blended by distance. Dungeons and custom maps
+    // carry their own rows there, so a map without a continent still gets a sky and fog of its
+    // own. Its whole-map rule is the position and not the falloff, though: Ahn'Qiraj's single
+    // row sits at the origin with a falloff of 480/837, which the continent rule above would
+    // mistake for an area light. Null when the map carries no rows at all: the client falls
+    // back to its id-1 record there, but that global quirk has no business lighting a park the
+    // editor invented, and the plain default light stands in better.
+    public Sampled? SampleForMap(int mapId, float glX, float glZ, float time)
+    {
+        float lx = 36f * (glX + MapHalf), lz = 36f * (glZ + MapHalf);
+        uint defParam = 0, zoneParam = 0;
+        float bestW = 0f;
+        bool any = false;
+        for (int i = 0; i < Light.RecordCount; i++)
+        {
+            if (Light.GetI(i, FMap) != mapId) continue;
+            any = true;
+            float f1 = Light.GetF(i, FFall1);
+            uint p = Light.GetU(i, FParamClear);
+            float x = Light.GetF(i, FX), y = Light.GetF(i, 3), z = Light.GetF(i, FZ);
+            if ((x == 0f && y == 0f && z == 0f) || f1 <= 1f) { if (defParam == 0) defParam = p; continue; }
+            float dx = x - lx, dz = z - lz;
+            float dist = MathF.Sqrt(dx * dx + dz * dz);
+            if (dist >= f1) continue;
+            float f0 = Light.GetF(i, FFall0);
+            float w = f1 > f0 ? Math.Clamp((f1 - dist) / (f1 - f0), 0f, 1f) : 1f;
+            if (w > bestW) { bestW = w; zoneParam = p; }
+        }
+        return any ? Blend(defParam, zoneParam, bestW, time) : null;
+    }
+
+    // The bands of the two parameters a spot ended up between, mixed by the weight the spot sits
+    // at: the whole-map light under everything and the zone that reaches it over.
+    private Sampled Blend(uint defParam, uint zoneParam, float bestW, float time)
+    {
         if (defParam == 0) defParam = zoneParam != 0 ? zoneParam : (uint)DefaultNightParam;
         if (zoneParam == 0) zoneParam = defParam;
 

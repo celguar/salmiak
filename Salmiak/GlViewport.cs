@@ -285,6 +285,8 @@ public sealed partial class GlViewport : GLWpfControl, IDisposable
         //The light bands belong to the archives, so a new set means reading them again.
         _zoneLight = null;
         _zoneLightTried = false;
+        _mapIdCached = -2;
+        _mapIdCachedFor = null;
         if (IsHandleCreated)
         {
             _texCache?.Dispose();
