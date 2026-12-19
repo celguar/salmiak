@@ -18,6 +18,11 @@ public sealed class M2File
 
     public List<uint> TextureTypes { get; } = new();
 
+    // The materials array (header +0x84 count, +0x88 offset, four bytes a record: flags and
+    // blending mode). The texture units name one each, and the blending mode is what puts a
+    // submesh in the client's translucent list: 0 opaque, 1 alpha-keyed, 2 and up blend.
+    public List<M2Material> Materials { get; } = new();
+
     public List<M2Submesh> Submeshes { get; } = new();
 
     // Classic animation data. Bones/sequences are kept as raw bytes plus track offsets:
@@ -257,12 +262,33 @@ public sealed class M2File
             m2.TextureTypes.Add(type);
         }
 
+        // The materials the texture units name, read straight from the header pair. The waterfall
+        // doodads carry blend 2 here, which is the client's GxBlend_Alpha: the standard alpha
+        // blend, not an alpha key, which is what makes the water read as a flow instead of foam.
+        uint nMaterials = U(33), ofsMaterials = U(34);
+        if (ofsMaterials > 0 && ofsMaterials + (long)nMaterials * 4 <= stream.Length)
+        {
+            stream.Position = ofsMaterials;
+            for (int i = 0; i < nMaterials; i++)
+            {
+                m2.Materials.Add(new M2Material
+                {
+                    Flags = r.ReadUInt16(),
+                    Blend = r.ReadUInt16(),
+                });
+            }
+        }
+
         var submeshTexture = new Dictionary<int, int>();
         var submeshUvAnim = new Dictionary<int, int>();
+        var submeshMaterial = new Dictionary<int, int>();
         for (int i = 0; i < nTexU; i++)
         {
             stream.Position = ofsTexU + (long)i * 24 + 4;
             int submeshIndex = r.ReadUInt16();
+            stream.Position = ofsTexU + (long)i * 24 + 10;
+            int materialId = r.ReadUInt16();
+            submeshMaterial.TryAdd(submeshIndex, materialId);
             stream.Position = ofsTexU + (long)i * 24 + 16;
             int textureId = r.ReadUInt16();
             submeshTexture.TryAdd(submeshIndex, textureId);
@@ -293,6 +319,8 @@ public sealed class M2File
             int lookupId = submeshTexture.TryGetValue(i, out var t) ? t : 0;
             int texId = lookupId >= 0 && lookupId < texLookup.Length ? texLookup[lookupId] : lookupId;
             string path = texId >= 0 && texId < m2.Textures.Count ? m2.Textures[texId] : "";
+            int matId = submeshMaterial.TryGetValue(i, out var mm) ? mm : -1;
+            ushort blend = matId >= 0 && matId < m2.Materials.Count ? m2.Materials[matId].Blend : (ushort)0;
             m2.Submeshes.Add(new M2Submesh
             {
                 MeshId = meshId,
@@ -306,6 +334,8 @@ public sealed class M2File
                 TexturePath = path,
                 TextureType = texId >= 0 && texId < m2.TextureTypes.Count ? m2.TextureTypes[texId] : 0u,
                 UvAnim = submeshUvAnim.TryGetValue(i, out var uvAnim) ? uvAnim : -1,
+                Blend = blend,
+                MaterialId = matId,
             });
         }
 
@@ -424,4 +454,22 @@ public struct M2Submesh
     // not animated. Measured on the 1.12 client's doodads: the waterfall's two units look up
     // animations 0 and 1, whose uv offset keys scroll the water.
     public int UvAnim;
+
+    // The blending mode of the material the submesh's texture unit names (the M2 materials
+    // array, header +0x84/+0x88): 0 opaque, 1 alpha-keyed, 2 the standard alpha blend, 3/4
+    // additive, 5/6 modulate. The client puts everything above 1 in the translucent list, so
+    // the waterfalls' sheets blend over the rock instead of being cut by an alpha key.
+    public ushort Blend;
+
+    // The material this submesh's texture unit names, or -1 when the unit names none. Two
+    // units of one material on one submesh are what the client combines into a single
+    // two-texture pass (M2Shared's SubstituteSpecializedShaders), which is how a waterfall's
+    // scrolling spray modulates over its static sheet instead of blending twice.
+    public int MaterialId;
+}
+
+public struct M2Material
+{
+    public ushort Flags;
+    public ushort Blend;
 }
