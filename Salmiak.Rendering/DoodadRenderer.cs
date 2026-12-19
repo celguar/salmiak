@@ -15,7 +15,7 @@ public sealed class DoodadRenderer : IDisposable
 
     private readonly MpqManager _mpq;
     private TextureCache? _tex;
-    private int _shader, _uMVP, _uModel, _uTex, _uCamPos, _uFogColor, _uFogRange, _uAlpha, _uHighlight, _uLightTint;
+    private int _shader, _uMVP, _uModel, _uTex, _uCamPos, _uFogColor, _uFogRange, _uAlpha, _uAlphaCutoff, _uHighlight, _uLightTint;
     // The world's own light, which the doodads are shaded with the same way the ground is.
     private int _uSunDir, _uAmbient, _uDiffuse, _uFogRate;
 
@@ -80,6 +80,7 @@ public sealed class DoodadRenderer : IDisposable
         public M2Pose? Pose;
         public M2UvAnimation? UvSampler;
         public int[] UvAnims = [];
+        public ushort[] Blends = [];
     }
 
     private readonly Dictionary<string, GpuModel?> _models = new(StringComparer.OrdinalIgnoreCase);
@@ -106,6 +107,7 @@ public sealed class DoodadRenderer : IDisposable
         public M2Pose? Pose;
         public M2UvAnimation? UvSampler;
         public int[] UvAnims = [];      // one per Submeshes entry, -1 when the unit is not animated
+        public ushort[] Blends = [];    // one per Submeshes entry, the material's blending mode
         // The sequence a model plays when none was asked for and the one its rest pose comes from.
         public int DefaultSequence = -1;
     }
@@ -214,7 +216,7 @@ public sealed class DoodadRenderer : IDisposable
 
     public readonly record struct DoodadHit(AdtFile? Adt, int Index, string? ExternalPath, float ExternalScale);
 
-    private int _idShader, _uIdMVP, _uIdTex, _uIdColor;
+    private int _idShader, _uIdMVP, _uIdTex, _uIdColor, _uIdAlphaCutoff;
     private int _uIdBones, _uIdBoneCount;
     private int _fbo, _fboColor, _fboDepth, _fboW, _fboH;
 
@@ -455,6 +457,7 @@ public sealed class DoodadRenderer : IDisposable
 
             var subs = new List<(int, int, string)>(m2.Submeshes.Count);
             var uvAnims = new List<int>(m2.Submeshes.Count);
+            var blends = new List<ushort>(m2.Submeshes.Count);
             foreach (var sm in m2.Submeshes)
             {
                 if (charModel && !CharGeosetVisible(sm.MeshId, look!.HairGeoset)) continue;
@@ -467,11 +470,13 @@ public sealed class DoodadRenderer : IDisposable
                 }
                 subs.Add((sm.IndexStart, sm.IndexCount, tex));
                 uvAnims.Add(sm.UvAnim);
+                blends.Add(sm.Blend);
                 if (tex.Length > 0 && !cm.Textures.ContainsKey(tex))
                     cm.Textures[tex] = CpuTexture(tex);
             }
             cm.Submeshes = subs.ToArray();
             cm.UvAnims = uvAnims.ToArray();
+            cm.Blends = blends.ToArray();
             cm.DefaultSequence = IdleSequence(m2);
             if (render)
             {
@@ -657,6 +662,7 @@ public sealed class DoodadRenderer : IDisposable
         }
         g.Submeshes = subs;
         g.UvAnims = cm.UvAnims;
+        g.Blends = cm.Blends;
         g.UvSampler = cm.UvSampler;
         g.DefaultSequence = cm.DefaultSequence;
         if (cm.Pose != null && cm.SkinAttrib.Length > 0) UploadSkin(g, cm, cm.Pose!);
@@ -891,13 +897,7 @@ public sealed class DoodadRenderer : IDisposable
             var g = inst.Model;
             var skinned = BeginModel(g, AnimateNpcs, NpcSequence, npcElapsed, _uBones, _uBoneCount, false);
             GL.BindVertexArray(skinned ? g.SkinVao : g.Vao);
-            for (int i = 0; i < g.Submeshes.Length; i++)
-            {
-                var (start, count, texId) = g.Submeshes[i];
-                if (AnimateNpcs && g.UvSampler != null) SetUv(g, NpcSequence, npcElapsed, i, false);
-                GL.BindTexture(TextureTarget.Texture2D, texId);
-                GL.DrawElements(PrimitiveType.Triangles, count, DrawElementsType.UnsignedInt, start * sizeof(uint));
-            }
+            DrawModelSubs(g, NpcSequence, npcElapsed, AnimateNpcs, false, true);
         }
         if (dim) GL.Disable(EnableCap.Blend);
         GL.Uniform1(_uAlpha, 1f);
@@ -1007,6 +1007,56 @@ public sealed class DoodadRenderer : IDisposable
         else { UploadUv(uv, _uUvXform); _uvDirty = true; }
     }
 
+    // The two passes the client keeps for one model's submeshes: the opaque and alpha-keyed ones
+    // first with their alpha key, then the translucent ones over them with blending on, depth
+    // writes off and no key. The material's blending mode says which pass and how it blends
+    // (render.md's lists and ComputeElementShaders' alpha reference): 0 opaque, 1 alpha-keyed,
+    // 2 the standard alpha blend the waterfalls carry, 3/4 additive, 5/6 modulate. This is what
+    // makes a waterfall's sheet read as a flow over the rock instead of the foam specks a 0.5
+    // alpha key leaves of it, since the sheet's texels are mostly soft, not opaque.
+    //
+    // A waterfall's two sheets are two elements of that translucent list, each blended over the
+    // last with its own texel alpha - the client combines batches into one two-texture pass only
+    // when a single batch carries two textures, which is not the case here - so the static sheet
+    // and the scrolling spray each land once and their coverage composes the way the game's does.
+    private void DrawModelSubs(GpuModel g, int seq, int elapsed, bool animate, bool idPass, bool depthMask)
+    {
+        var cutoffLoc = idPass ? _uIdAlphaCutoff : _uAlphaCutoff;
+        bool entryBlend = GL.IsEnabled(EnableCap.Blend);
+        bool turnedBlend = false;
+        for (int i = 0; i < g.Submeshes.Length; i++)
+        {
+            var (start, count, texId) = g.Submeshes[i];
+            ushort blend = BlendOf(g, i);
+            if (blend > 1)
+            {
+                if (!turnedBlend && !entryBlend) { GL.Enable(EnableCap.Blend); turnedBlend = true; }
+                GL.DepthMask(false);
+                var (src, dst) = BlendFactors(blend);
+                GL.BlendFunc(src, dst);
+                GL.Uniform1(cutoffLoc, 0f);
+            }
+            else GL.Uniform1(cutoffLoc, 0.5f);
+            if (animate && g.UvSampler != null) SetUv(g, seq, elapsed, i, idPass);
+            GL.BindTexture(TextureTarget.Texture2D, texId);
+            GL.DrawElements(PrimitiveType.Triangles, count, DrawElementsType.UnsignedInt, start * sizeof(uint));
+        }
+        if (turnedBlend) GL.Disable(EnableCap.Blend);
+        if (depthMask) GL.DepthMask(true);
+    }
+
+    private static ushort BlendOf(GpuModel g, int i) => i < g.Blends.Length ? g.Blends[i] : (ushort)0;
+
+    // The device blend factors of the M2 blend modes that land in the translucent list
+    // (EGxBlend: 2 Alpha, 3 NoAlphaAdd, 4 Add, 5/6 Mod).
+    private static (BlendingFactor Src, BlendingFactor Dst) BlendFactors(ushort blend) => blend switch
+    {
+        3 => (BlendingFactor.One, BlendingFactor.One),
+        4 => (BlendingFactor.SrcAlpha, BlendingFactor.One),
+        5 or 6 => (BlendingFactor.DstColor, BlendingFactor.Zero),
+        _ => (BlendingFactor.SrcAlpha, BlendingFactor.OneMinusSrcAlpha),
+    };
+
     // noggit-cinder's ModelInstance::isInRenderDist. dist = distance(camera, center) - bounding
     // radius * scale; cull when dist >= render distance, then small objects cull sooner by size
     // category: size_cat < 1 -> 300, size_cat < 4 -> 500, size_cat < 25 -> 1000. A bigger render
@@ -1039,13 +1089,7 @@ public sealed class DoodadRenderer : IDisposable
             var g = inst.Model;
             var skinned = BeginModel(g, AnimateDoodads, DoodadSequence, elapsed, _uBones, _uBoneCount, false);
             GL.BindVertexArray(skinned ? g.SkinVao : g.Vao);
-            for (int i = 0; i < g.Submeshes.Length; i++)
-            {
-                var (start, count, texId) = g.Submeshes[i];
-                if (AnimateDoodads && g.UvSampler != null) SetUv(g, DoodadSequence, elapsed, i, false);
-                GL.BindTexture(TextureTarget.Texture2D, texId);
-                GL.DrawElements(PrimitiveType.Triangles, count, DrawElementsType.UnsignedInt, start * sizeof(uint));
-            }
+            DrawModelSubs(g, DoodadSequence, elapsed, AnimateDoodads, false, true);
         }
     }
 
@@ -1085,11 +1129,7 @@ public sealed class DoodadRenderer : IDisposable
         GL.BlendFunc(BlendingFactor.SrcAlpha, BlendingFactor.OneMinusSrcAlpha);
         GL.DepthMask(false);
         GL.BindVertexArray(model.Vao);
-        foreach (var (start, count, texId) in model.Submeshes)
-        {
-            GL.BindTexture(TextureTarget.Texture2D, texId);
-            GL.DrawElements(PrimitiveType.Triangles, count, DrawElementsType.UnsignedInt, start * sizeof(uint));
-        }
+        DrawModelSubs(model, -1, 0, false, false, false);
         GL.BindVertexArray(0);
         GL.DepthMask(true);
         GL.Disable(EnableCap.Blend);
@@ -1173,13 +1213,7 @@ public sealed class DoodadRenderer : IDisposable
             var g = inst.Model;
             var skinned = BeginModel(g, animate, requestedSequence, elapsed, _uIdBones, _uIdBoneCount, true);
             GL.BindVertexArray(skinned ? g.SkinVao : g.Vao);
-            for (int i = 0; i < g.Submeshes.Length; i++)
-            {
-                var (start, count, texId) = g.Submeshes[i];
-                if (animate && g.UvSampler != null) SetUv(g, requestedSequence, elapsed, i, true);
-                GL.BindTexture(TextureTarget.Texture2D, texId);
-                GL.DrawElements(PrimitiveType.Triangles, count, DrawElementsType.UnsignedInt, start * sizeof(uint));
-            }
+            DrawModelSubs(g, requestedSequence, elapsed, animate, true, true);
         }
     }
 
@@ -1240,11 +1274,7 @@ public sealed class DoodadRenderer : IDisposable
         SetBoneCount(_uBoneCount, 0, false);
 
         GL.BindVertexArray(m.Vao);
-        foreach (var (start, count, texId) in m.Submeshes)
-        {
-            GL.BindTexture(TextureTarget.Texture2D, texId);
-            GL.DrawElements(PrimitiveType.Triangles, count, DrawElementsType.UnsignedInt, start * sizeof(uint));
-        }
+        DrawModelSubs(m, -1, 0, false, false, true);
         GL.BindVertexArray(0);
 
         var px = new byte[size * size * 4];
@@ -1343,9 +1373,10 @@ public sealed class DoodadRenderer : IDisposable
             in vec2 vUV;
             uniform sampler2D uTex;
             uniform vec3 uIdColor;
+            uniform float uAlphaCutoff;
             out vec4 FragColor;
             void main() {
-                if (texture(uTex, vUV).a < 0.5) discard;
+                if (texture(uTex, vUV).a < uAlphaCutoff) discard;
                 FragColor = vec4(uIdColor, 1.0);
             }
             """;
@@ -1357,6 +1388,7 @@ public sealed class DoodadRenderer : IDisposable
         _uIdMVP = GL.GetUniformLocation(_idShader, "uMVP");
         _uIdTex = GL.GetUniformLocation(_idShader, "uTex");
         _uIdColor = GL.GetUniformLocation(_idShader, "uIdColor");
+        _uIdAlphaCutoff = GL.GetUniformLocation(_idShader, "uAlphaCutoff");
         var (idBoneAt, idBoneStride) = BoneArrayLocation(_idShader);
         _uIdBones = idBoneAt;
         _boneStrideId = idBoneStride;
@@ -1423,12 +1455,14 @@ public sealed class DoodadRenderer : IDisposable
             #version 330 core
             in vec3 vNorm;
             in vec2 vUV;
+            in vec2 vUV2;
             in vec3 vWorld;
             uniform sampler2D uTex;
             uniform vec3 uCamPos;
             uniform vec3 uFogColor;
             uniform vec2 uFogRange;
             uniform float uAlpha;
+            uniform float uAlphaCutoff;
             uniform int uHighlight;
             uniform vec3 uLightTint;
             // The same shading the ground and the instanced models keep, so a posed model is lit
@@ -1440,7 +1474,10 @@ public sealed class DoodadRenderer : IDisposable
             out vec4 FragColor;
             void main() {
                 vec4 tex = texture(uTex, vUV);
-                if (tex.a < 0.5) discard;
+                // The opaque passes key at 0.5 like the client's alpha-keyed batches; the
+                // translucent ones pass everything and let the blend carry the texel's alpha,
+                // which is what a waterfall's sheet is.
+                if (tex.a < uAlphaCutoff) discard;
                 float ndl = clamp(dot(normalize(vNorm), uSunDir), 0.0, 1.0);
                 vec3 light = mix(uAmbient * 0.699999988, uAmbient * 1.10000002, 0.5 + (0.5 * ndl));
                 vec3 rgb = clamp(tex.rgb * (light + uDiffuse * ndl), 0.0, 1.0) * uLightTint;
@@ -1449,7 +1486,12 @@ public sealed class DoodadRenderer : IDisposable
                 float dist = length(vWorld - uCamPos);
                 float span = max(uFogRange.y - uFogRange.x, 0.001);
                 float fog = 1.0 - min(pow(max(dist * (-(1.0 / span)) + uFogRange.y / span, 0.0), max(uFogRate, 1.0)), 1.0);
-                FragColor = vec4(mix(rgb, uFogColor, fog), uAlpha);
+                // The translucent passes blend with this alpha, so it has to carry the texel's
+                // own: a flat 1.0 here would paint a waterfall's soft sheet solid over the rock
+                // behind it. The opaque passes key instead and never blend, so theirs keep the
+                // uniform's value, which the dimmed previews set below one.
+                float a = uAlphaCutoff > 0.5 ? uAlpha : uAlpha * tex.a;
+                FragColor = vec4(mix(rgb, uFogColor, fog), a);
             }
             """;
 
@@ -1465,6 +1507,7 @@ public sealed class DoodadRenderer : IDisposable
         _uFogColor = GL.GetUniformLocation(_shader, "uFogColor");
         _uFogRange = GL.GetUniformLocation(_shader, "uFogRange");
         _uAlpha = GL.GetUniformLocation(_shader, "uAlpha");
+        _uAlphaCutoff = GL.GetUniformLocation(_shader, "uAlphaCutoff");
         _uHighlight = GL.GetUniformLocation(_shader, "uHighlight");
         _uLightTint = GL.GetUniformLocation(_shader, "uLightTint");
         _uSunDir = GL.GetUniformLocation(_shader, "uSunDir");
